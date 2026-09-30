@@ -12218,6 +12218,9 @@ int item::gun_range( const Character *p ) const
         ret += full_bonus + half_bonus;
     }
 
+    // 0.H 兼容层：RANGE 附魔值对枪械射程的加成（附魔后再由 RANGE_HARD_CAP 兜底）
+    ret = static_cast<int>( p->enchantment_cache->modify_value( enchant_vals::mod::RANGE, ret ) );
+
     return std::min( std::max( 0, ret ), RANGE_HARD_CAP );
 }
 

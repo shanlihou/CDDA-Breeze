@@ -1199,6 +1199,11 @@ int Character::fire_gun( const tripoint &target, int shots, item &gun )
         projectile proj = make_gun_projectile( gun );
         // 玩家用弓弩射出的一箭：命中判定在弹道结算时按优势/劣势投两次取较好或较差的一次
         proj.advantage_roll = gun.is_bow_or_crossbow() && is_avatar();
+        // 0.H 兼容层：RANGED_DAMAGE 附魔值对远程伤害的加成
+        for( damage_unit &elem : proj.impact.damage_units ) {
+            elem.amount = enchantment_cache->modify_value( enchant_vals::mod::RANGED_DAMAGE,
+                          elem.amount );
+        }
         dispersion_sources dispersion = get_weapon_dispersion( gun );
         dispersion.add_range( recoil_total() );
         dispersion.add_spread( proj.shot_spread );
@@ -3497,6 +3502,12 @@ bool target_ui::prompt_friendlies_in_lof()
 {
     if( mode != TargetMode::Fire ) {
         debugmsg( "Not implemented" );
+        return true;
+    }
+
+    // 0.H 兼容层：AVOID_FRIENDRY_FIRE —— 拥有该附魔时不提示火线上的友军
+    // （语义为"射击会自动避开友军"，因此无需再询问）
+    if( you->enchantment_cache->get_value_add( enchant_vals::mod::AVOID_FRIENDRY_FIRE ) > 0 ) {
         return true;
     }
 
