@@ -220,6 +220,8 @@ struct conditional_t {
         void set_npc_movement_policy( const JsonObject &jo, const std::string &member );
         void set_days_since( const JsonObject &jo, const std::string &member );
         void set_is_season( const JsonObject &jo, const std::string &member );
+        // 0.H 兼容层：{"is_mid_autumn_holiday": true/false} —— 按现实日期判断是否中秋
+        void set_is_mid_autumn_holiday( const JsonObject &jo, const std::string &member );
         void set_is_weather( const JsonObject &jo, const std::string &member );
         void set_mod_is_loaded( const JsonObject &jo, const std::string &member );
         void set_mission_goal( const JsonObject &jo, const std::string &member, bool is_npc );
