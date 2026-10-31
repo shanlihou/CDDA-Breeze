@@ -37,7 +37,7 @@ public class SplashScreen extends Activity {
     // versionName comes from `git describe` and versionCode is fixed per release, so a
     // data-only edit produces an identical install key and devices keep running the
     // previously extracted (stale) data. Incrementing this forces a re-extract.
-    private static final int DATA_REVISION = 4;
+    private static final int DATA_REVISION = 5;
     private ProgressDialog installDialog;
 
     private AlertDialog accessibilityServicesAlert;
