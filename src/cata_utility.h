@@ -602,9 +602,10 @@ holiday get_holiday_from_time( std::time_t time = 0, bool force_refresh = false 
 
 
 /**
- * Return the real-world year when the given local date is inside a configured
- * Mid-Autumn Festival holiday window, or 0 when it is not.
- * Official holiday windows are added after they are announced.
+ * Return the real-world year when the given local date is inside the Mid-Autumn
+ * Festival holiday window, or 0 when it is not.
+ * The window is derived from the lunar table used by is_mid_autumn_holiday():
+ * it starts on the festival day (lunar 8/15) and lasts mid_autumn_holiday_days.
  */
 int get_mid_autumn_holiday_year( std::time_t time = 0 );
 
