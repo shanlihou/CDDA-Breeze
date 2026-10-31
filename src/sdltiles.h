@@ -64,6 +64,8 @@ void load_tileset();
 void rescale_tileset( int size );
 bool save_screenshot( const std::string &file_path );
 void toggle_fullscreen_window();
+// Live-applies WINDOW_BORDERLESS / WINDOW_OPACITY to the main window.
+void apply_window_chrome();
 
 struct window_dimensions {
     point scaled_font_size;

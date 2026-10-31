@@ -2564,6 +2564,16 @@ void options_manager::add_options_graphics()
     "windowedbl", COPT_CURSES_HIDE
 #endif
        );
+
+    add( "WINDOW_BORDERLESS", "graphics", to_translation( "Borderless window" ),
+         to_translation( "If true, removes the title bar and window frame in windowed mode.  While holding Alt you can drag the window with the left mouse button.  Applies immediately." ),
+         false
+       );
+
+    add( "WINDOW_OPACITY", "graphics", to_translation( "Window opacity (%)" ),
+         to_translation( "Overall window transparency in windowed mode.  100 means fully opaque.  Applies immediately.  Has no effect in fullscreen." ),
+         10, 100, 100
+       );
 #endif
 
 #if !defined(__ANDROID__)
@@ -3865,6 +3875,10 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
                 world_generator->active_world->save();
             }
             g->on_options_changed();
+#if !defined(__ANDROID__) && (defined(TILES) || defined(_WIN32))
+            // Live-apply window chrome (borderless / opacity) without restart.
+            apply_window_chrome();
+#endif
         } else {
             lang_changed = false;
             terminal_size_changed = false;

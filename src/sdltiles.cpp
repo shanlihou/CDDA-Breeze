@@ -415,6 +415,10 @@ static void WinCreate()
     } else if( get_option<std::string>( "FULLSCREEN" ) == "maximized" ) {
         window_flags |= SDL_WINDOW_MAXIMIZED;
     }
+
+    if( get_option<bool>( "WINDOW_BORDERLESS" ) ) {
+        window_flags |= SDL_WINDOW_BORDERLESS;
+    }
 #endif
 #if defined(__ANDROID__)
     // Without this, the game only displays in the top-left 1/4 of the window.
@@ -455,6 +459,10 @@ static void WinCreate()
                                       window_flags
                                     ) );
     throwErrorIf( !::window, "SDL_CreateWindow failed" );
+
+#if !defined(__ANDROID__)
+    apply_window_chrome();
+#endif
 
 #if defined(_WIN32)
     // The font metrics are already native-DPI sized.  Keep the physical window
@@ -2420,7 +2428,35 @@ void toggle_fullscreen_window()
     SDL_GetWindowSize( window.get(), &nw, &nh );
     handle_resize( nw, nh );
     fullscreen = !fullscreen;
+    // Re-apply borderless / opacity after leaving fullscreen.
+    apply_window_chrome();
 }
+
+void apply_window_chrome()
+{
+#if !defined(__ANDROID__)
+    if( !::window ) {
+        return;
+    }
+    const Uint32 flags = SDL_GetWindowFlags( ::window.get() );
+    if( flags & ( SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP ) ) {
+        // Border and opacity have no meaning in fullscreen.
+        return;
+    }
+    SDL_SetWindowBordered( ::window.get(),
+                           get_option<bool>( "WINDOW_BORDERLESS" ) ? SDL_FALSE : SDL_TRUE );
+    int opacity = get_option<int>( "WINDOW_OPACITY" );
+    opacity = std::max( 10, std::min( 100, opacity ) );
+    SDL_SetWindowOpacity( ::window.get(), opacity / 100.0f );
+#endif
+}
+
+#if !defined(__ANDROID__)
+// State for dragging a borderless window with Alt + left mouse button.
+static bool borderless_dragging = false;
+static point borderless_drag_mouse_start = point_zero;
+static point borderless_drag_window_start = point_zero;
+#endif
 
 #if defined(__ANDROID__)
 static float finger_down_x = -1.0f; // in pixels
@@ -3707,6 +3743,16 @@ static void CheckMessages()
                 gamepad::handle_scheduler_event( ev );
                 break;
             case SDL_MOUSEMOTION:
+#if !defined(__ANDROID__)
+                if( borderless_dragging ) {
+                    point mp;
+                    SDL_GetGlobalMouseState( &mp.x, &mp.y );
+                    SDL_SetWindowPosition( ::window.get(),
+                                           borderless_drag_window_start.x + mp.x - borderless_drag_mouse_start.x,
+                                           borderless_drag_window_start.y + mp.y - borderless_drag_mouse_start.y );
+                    break;
+                }
+#endif
                 if( get_option<std::string>( "HIDE_CURSOR" ) == "show" ||
                     get_option<std::string>( "HIDE_CURSOR" ) == "hidekb" ) {
                     if( !SDL_ShowCursor( -1 ) ) {
@@ -3721,6 +3767,22 @@ static void CheckMessages()
             case SDL_MOUSEBUTTONDOWN:
                 switch( ev.button.button ) {
                     case SDL_BUTTON_LEFT:
+#if !defined(__ANDROID__)
+                        // Alt + left click starts dragging a borderless window.
+                        if( ::window &&
+                            ( SDL_GetWindowFlags( ::window.get() ) & SDL_WINDOW_BORDERLESS ) &&
+                            !( SDL_GetWindowFlags( ::window.get() ) &
+                               ( SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP ) ) &&
+                            ( SDL_GetModState() & KMOD_ALT ) ) {
+                            borderless_dragging = true;
+                            SDL_GetGlobalMouseState( &borderless_drag_mouse_start.x,
+                                                     &borderless_drag_mouse_start.y );
+                            SDL_GetWindowPosition( ::window.get(),
+                                                   &borderless_drag_window_start.x,
+                                                   &borderless_drag_window_start.y );
+                            break;
+                        }
+#endif
                         last_input = input_event( MouseInput::LeftButtonPressed, input_event_t::mouse );
                         break;
                     case SDL_BUTTON_RIGHT:
@@ -3732,6 +3794,12 @@ static void CheckMessages()
             case SDL_MOUSEBUTTONUP:
                 switch( ev.button.button ) {
                     case SDL_BUTTON_LEFT:
+#if !defined(__ANDROID__)
+                        if( borderless_dragging ) {
+                            borderless_dragging = false;
+                            break;
+                        }
+#endif
                         last_input = input_event( MouseInput::LeftButtonReleased, input_event_t::mouse );
                         break;
                     case SDL_BUTTON_RIGHT:

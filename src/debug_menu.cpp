@@ -3481,17 +3481,41 @@ static void item_search_rerun_from_history( item_search_kind menu_kind )
                         stats ? &*stats : nullptr, extra_info );
 }
 
+// vehicle::sm_pos 标注了 NOLINT(cata-serialize)——不随存档保存，而 mapbuffer 从磁盘
+// 单独加载 submap（unserialize_submaps -> add_submap）时也不会修复它，只有正规地图
+// 加载路径 map::loadn（map.cpp "Always fix submap coordinates"）才会把 sm_pos 设为
+// 当前 grid。因此全存档扫描时每辆车的 sm_pos 都是默认的 (0,0,0)，
+// global_part_pos3() = sm_to_ms_copy(sm_pos) + pos + precalc[0] 会退化成
+// pos + precalc[0]——所有命中都挤在地图原点附近（看起来就像"相对于载具的坐标"）。
+// submap::vehicles 只登记【锚点子图】的车（mapgen.cpp add_vehicle：
+// place_on_submap = get_submap_at_grid(sm_pos)），所以遍历某个 submap 时，把它的车的
+// sm_pos 临时设为该 submap 的绝对坐标即可让 global_part_pos3() 返回正确的绝对坐标。
+// 用 RAII guard 在离开作用域时恢复原值，避免污染 MAPBUFFER 里的缓存对象。
+struct scoped_veh_sm_pos {
+    tripoint *target;
+    tripoint old;
+    scoped_veh_sm_pos( tripoint *t, const tripoint_abs_sm &sm_abs )
+        : target( t ), old( *t ) {
+        *target = tripoint( sm_abs.x(), sm_abs.y(), sm_abs.z() );
+    }
+    ~scoped_veh_sm_pos() {
+        *target = old;
+    }
+};
+
 // 全存档扫描核心（物品 / 载具部件 / 家具共用）：枚举所有已落盘的 submap quad 文件
 // （maps/<seg>/<ox>.<oy>.<oz>.map），逐块加载并对每个 submap 调用 per_submap 回调，
 // 带节流进度条，并支持以玩家为中心限定最大搜索范围（0 = 扫全存档，慢可以等）。
 // 为避免整存档扫描时内存无限增长，定期释放已扫描的离载 submap。
-// per_submap 回调签名: ( submap &sm, const tripoint &topleft )，topleft 为该 submap
-// 左上角的绝对地图方块坐标（含 z）。hits（可为 nullptr）仅用于进度条显示命中数。
+// per_submap 回调签名: ( submap &sm, const tripoint &topleft, const tripoint_abs_sm &sm_abs )，
+// topleft 为该 submap 左上角的绝对地图方块坐标（含 z），sm_abs 为该 submap 的绝对坐标
+// （载具扫描需要它来临时修复 vehicle::sm_pos，见 scoped_veh_sm_pos）。
+// hits（可为 nullptr）仅用于进度条显示命中数。
 // 返回统计信息；范围输入取消 / 无数据可扫等前置失败时返回 nullopt。
 static std::optional<full_save_scan_stats> full_save_scan_submaps(
     const std::string &title,
     const std::vector<item_search_hit> *hits,
-    const std::function<void( submap &, const tripoint & )> &per_submap )
+    const std::function<void( submap &, const tripoint &, const tripoint_abs_sm & )> &per_submap )
 {
     // 1. 让玩家输入最大搜索范围（以玩家为中心的 overmap 数；0 = 扫全存档）
     std::string range_str = "0";
@@ -3570,7 +3594,7 @@ static std::optional<full_save_scan_stats> full_save_scan_submaps(
                     }
                     // 该 submap 左上角的绝对地图方块坐标（含 z）
                     const tripoint tl = sm_to_ms_copy( tripoint( smc.x(), smc.y(), smc.z() ) );
-                    per_submap( *sm, tl );
+                    per_submap( *sm, tl, smc );
                     ++stats.submaps;
                 }
             }
@@ -3614,7 +3638,7 @@ static std::optional<full_save_scan_stats> debug_scan_entire_save_core(
 {
     return full_save_scan_submaps(
                string_format( _( "Scanning save: %s" ), label ), &hits,
-    [&]( submap &sm, const tripoint &tl ) {
+    [&]( submap &sm, const tripoint &tl, const tripoint_abs_sm &sm_abs ) {
         // 地面 / 家具存储物品
         for( int tx = 0; tx < SEEX; ++tx ) {
             for( int ty = 0; ty < SEEY; ++ty ) {
@@ -3635,6 +3659,8 @@ static std::optional<full_save_scan_stats> debug_scan_entire_save_core(
             if( !veh ) {
                 continue;
             }
+            // 从磁盘加载的 submap 里 sm_pos 未恢复，临时修复后才能拿到正确的绝对坐标
+            const scoped_veh_sm_pos fix_sm_pos( &veh->sm_pos, sm_abs );
             const std::string vbase = string_format( _( "in vehicle: %s" ), veh->name );
             for( const vpart_reference &vp : veh->get_all_parts_with_fakes() ) {
                 vehicle_stack vitems = veh->get_items( vp.part_index() );
@@ -3661,11 +3687,15 @@ static std::optional<full_save_scan_stats> debug_scan_entire_save_vehicle_parts(
     const std::string needle = ascii_lower( input );
     return full_save_scan_submaps(
                string_format( _( "Scanning save: vehicle parts matching \"%s\"" ), input ), &hits,
-    [&]( submap &sm, const tripoint & ) {
+    [&]( submap &sm, const tripoint &, const tripoint_abs_sm &sm_abs ) {
         for( std::unique_ptr<vehicle> &veh : sm.vehicles ) {
             if( !veh ) {
                 continue;
             }
+            // 从磁盘加载的 submap 里 sm_pos 未恢复（默认 (0,0,0)），不修复的话
+            // global_part_pos3() 会把所有部件都算到地图原点附近。submap::vehicles
+            // 只登记锚点子图的车，所以临时把 sm_pos 设为本 submap 的绝对坐标即正确。
+            const scoped_veh_sm_pos fix_sm_pos( &veh->sm_pos, sm_abs );
             for( const vpart_reference &vp : veh->get_all_parts_with_fakes() ) {
                 const vpart_info &vpi = vp.info();
                 const std::string pname = vpi.name();
@@ -3697,7 +3727,7 @@ static std::optional<full_save_scan_stats> debug_scan_entire_save_furniture(
     const std::string needle = ascii_lower( input );
     return full_save_scan_submaps(
                string_format( _( "Scanning save: furniture matching \"%s\"" ), input ), &hits,
-    [&]( submap &sm, const tripoint &tl ) {
+    [&]( submap &sm, const tripoint &tl, const tripoint_abs_sm & ) {
         for( int tx = 0; tx < SEEX; ++tx ) {
             for( int ty = 0; ty < SEEY; ++ty ) {
                 const point tile( tx, ty );
