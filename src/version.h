@@ -1,2 +1,2 @@
 // NOLINT(cata-header-guard)
-#define VERSION "CDDA-寰-2.2-3190-gb893c23f-dirty"
+#define VERSION "cdda-breeze-12.8.6-2026-10-29-1335-40-g40141eab"
