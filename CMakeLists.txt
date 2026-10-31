@@ -48,7 +48,9 @@ endif ()
 add_definitions(-DCMAKE)
 
 include(GetGitRevisionDescription)
-git_describe(GIT_VERSION --tags --always --match "[0-9A-Z]*.[0-9A-Z]*")
+# 允许小写开头的 tag（本 fork 的版本 tag 为 cdda-breeze-x.y）。否则 match 会落到中文 tag
+# （CDDA-微风-2.2）上，而 CMake 按本地代码页解读 git 输出，写进 version.h 会变成乱码。
+git_describe(GIT_VERSION --tags --always --match "[0-9A-Za-z]*.[0-9A-Za-z]*")
 if (NOT "${GIT_VERSION}" MATCHES "GIT-NOTFOUND")
     string(REPLACE "-NOTFOUND" "" GIT_VERSION ${GIT_VERSION})
     file(WRITE ${CMAKE_SOURCE_DIR}/src/version.h
