@@ -36,6 +36,7 @@
 #include "system_locale.h"
 #include "translations.h"
 #include "try_parse_integer.h"
+#include "webdav_backup.h"
 #include "ui_manager.h"
 #include "worldfactory.h"
 
@@ -3231,9 +3232,24 @@ void options_manager::add_options_webdav()
         webdav_page_.items_.emplace_back();
     };
 
+    // 这一行不是真正的设置项，回车时会被 show() 拦下来打开「配置列表」
+    add( "WEBDAV_PROFILES", "webdav", to_translation( "配置列表" ),
+         to_translation( "回车打开 WebDAV 配置列表：新增 / 编辑 / 切换 / 删除服务器。\n"
+                         "可以同时保存多套服务器（最多 8 套），任何时候只有一套「当前使用」生效，\n"
+                         "备份、恢复、删除云端备份都作用在它上面。" ),
+         std::vector<id_and_option>{ { "open", to_translation( "（回车打开）" ) } }, "open" );
+
+    add_empty_line();
+
+    add( "WEBDAV_NAME", "webdav", to_translation( "配置名称" ),
+         to_translation( "只是给自己看的标签，例如「坚果云」「家里 NAS」。留空则显示服务器地址。" ),
+         "", 40
+       );
     add( "WEBDAV_HOST", "webdav", to_translation( "服务器地址" ),
          to_translation( "WebDAV 服务器的域名或 IP，不要带 http:// 或 https://，端口用冒号跟在后面。\n"
-                         "例：dav.jianguoyun.com（坚果云）  或  192.168.1.10:5244（自建 alist）" ),
+                         "例：dav.jianguoyun.com（坚果云）  或  192.168.1.10:5244（自建 alist）\n\n"
+                         "下面这几项对应的就是「当前使用」的那一套配置，改完即生效；\n"
+                         "想换服务器或再存一套，请用上面的「配置列表」。" ),
          "", 100
        );
     add( "WEBDAV_PATH", "webdav", to_translation( "备份目录" ),
@@ -3262,6 +3278,45 @@ void options_manager::add_options_webdav()
                          "不确定就先用 否，如果提示认证失败（HTTP 401）再改成 是。" ),
          false
        );
+
+    // ------------------------------------------------------------------
+    // 第 2 .. 8 套配置：设置页里隐藏，只能通过「配置列表」读写。
+    // 槽位 0（= 当前使用的那套）用的就是上面那些看得见的项。
+    //
+    // 下面这行空行是必要的：Page::removeRepeatedEmptyLines() 把隐藏项当空行，
+    // 连续的空/隐藏只留第一个 —— 先垫一个空行，后面整块隐藏项就会被全部吃掉，
+    // 不会有一条漏在设置页上（隐藏项本身仍会写进 options.json）。
+    // ------------------------------------------------------------------
+    add_empty_line();
+    const auto slot_id = []( int slot, const char *field ) {
+        return string_format( "WEBDAV_%d_%s", slot, field );
+    };
+    for( int i = 1; i < webdav::MAX_PROFILES; i++ ) {
+        add( slot_id( i, "NAME" ), "webdav", to_translation( "配置名称" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             "", 40, COPT_ALWAYS_HIDE );
+        add( slot_id( i, "HOST" ), "webdav", to_translation( "服务器地址" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             "", 100, COPT_ALWAYS_HIDE );
+        add( slot_id( i, "PATH" ), "webdav", to_translation( "备份目录" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             "", 100, COPT_ALWAYS_HIDE );
+        add( slot_id( i, "USE_HTTPS" ), "webdav", to_translation( "使用 HTTPS" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             true, COPT_ALWAYS_HIDE );
+        add( slot_id( i, "USER" ), "webdav", to_translation( "用户名" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             "", 100, COPT_ALWAYS_HIDE );
+        add( slot_id( i, "PASSWORD" ), "webdav", to_translation( "密码" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             "", 100, COPT_ALWAYS_HIDE );
+        add( slot_id( i, "AUTH_DIGEST" ), "webdav", to_translation( "使用 Digest 认证" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             false, COPT_ALWAYS_HIDE );
+    }
+    add( webdav::opt::COUNT, "webdav", to_translation( "配置数量" ),
+         to_translation( "内部使用：一共保存了几套 WebDAV 配置。" ),
+         1, webdav::MAX_PROFILES, 1, COPT_ALWAYS_HIDE );
 }
 
 // Helper method to isolate #ifdeffed tiles code.
@@ -3776,6 +3831,21 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
             }
             sfx::play_variant_sound( "menu_move", "default", 100 );
         } else if( action == "CONFIRM" ) {
+            if( opt_name == webdav::opt::LIST ) {
+                // 这一行不是真的设置，回车只是把「WebDAV 配置列表」弹出来
+                bool touched = false;
+                {
+                    ui_adaptor dummy( ui_adaptor::disable_uis_below {} );
+                    touched = webdav::show_profile_list();
+                }
+                if( touched ) {
+                    // 配置界面里已经整份写盘了；同步基准值，免得下面那次
+                    // “保存更改？”被点了“否”时把刚存的配置在内存里回滚掉
+                    OPTIONS_OLD = OPTIONS;
+                }
+                recalc_startpos = true;
+                continue;
+            }
             if( current_opt.getType() == "bool" || current_opt.getType() == "string_select" ||
                 current_opt.getType() == "string_input" || current_opt.getType() == "int_map" ) {
                 current_opt.setNext();
@@ -3932,6 +4002,17 @@ void options_manager::serialize( JsonOut &json ) const
 {
     json.start_array();
 
+    std::unordered_set<std::string> written;
+
+    const auto write_one = [&json]( const options_manager::cOpt & opt ) {
+        json.start_object();
+        json.member( "info", opt.getTooltip() );
+        json.member( "default", opt.getDefaultText( false ) );
+        json.member( "name", opt.getName() );
+        json.member( "value", opt.getValue( true ) );
+        json.end_object();
+    };
+
     for( const Page &p : pages_ ) {
         for( const std::optional<std::string> &opt_name : p.items_ ) {
             if( !opt_name ) {
@@ -3945,16 +4026,26 @@ void options_manager::serialize( JsonOut &json ) const
                     continue;
                 }
 
-                json.start_object();
-
-                json.member( "info", opt.getTooltip() );
-                json.member( "default", opt.getDefaultText( false ) );
-                json.member( "name", opt.getName() );
-                json.member( "value", opt.getValue( true ) );
-
-                json.end_object();
+                written.insert( *opt_name );
+                write_one( opt );
             }
         }
+    }
+
+    // 不进设置页的隐藏项也要存下来：例如 WebDAV 的第 2..8 套服务器配置，
+    // 它们没有出现在任何 Page 里，不写就只活在内存中，重启即丢。
+    for( const auto &elem : options ) {
+        if( !elem.second.is_hidden() ) {
+            continue;
+        }
+        if( elem.second.getPage() == "world_default" && !is_native_world_option( elem.first ) ) {
+            continue;
+        }
+        // 已经作为页内项写过的不重复写
+        if( written.count( elem.first ) != 0 ) {
+            continue;
+        }
+        write_one( elem.second );
     }
 
     json.end_array();

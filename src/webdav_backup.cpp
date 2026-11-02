@@ -18,14 +18,17 @@
 #include <curl/curl.h>
 #include <zlib.h>
 
+#include "cata_utility.h"
 #include "cursesdef.h"
 #include "color.h"
 #include "filesystem.h"
 #include "game.h"
+#include "json.h"
 #include "options.h"
 #include "output.h"
 #include "path_info.h"
 #include "string_formatter.h"
+#include "string_input_popup.h"
 #include "tgz_archiver.h"
 #include "translations.h"
 #include "ui.h"
@@ -114,10 +117,10 @@ std::string url_decode( const std::string &s )
     return out;
 }
 
-/// 设置里的服务器地址，去掉误填的协议前缀与首尾空白
-std::string opt_host()
+/// 服务器地址去掉误填的协议前缀、首尾空白与末尾斜杠
+std::string normalize_host( const std::string &raw )
 {
-    std::string h = trim_str( get_option<std::string>( webdav::opt::HOST ) );
+    std::string h = trim_str( raw );
     const std::string lower = to_lower( h );
     if( starts_with( lower, "https://" ) ) {
         h = h.substr( 8 );
@@ -128,28 +131,6 @@ std::string opt_host()
         h.pop_back();
     }
     return trim_str( h );
-}
-
-/// 服务器根地址：scheme://host（末尾不带 "/"）；未配置时返回空串
-std::string base_url_from_options()
-{
-    const std::string host = opt_host();
-    if( host.empty() ) {
-        return std::string();
-    }
-    const bool https = get_option<bool>( webdav::opt::USE_HTTPS );
-    return std::string( https ? "https://" : "http://" ) + host;
-}
-
-/// 取 URL 的 scheme://host 部分
-std::string scheme_host( const std::string &url )
-{
-    const size_t p = url.find( "://" );
-    if( p == std::string::npos ) {
-        return std::string();
-    }
-    const size_t q = url.find( '/', p + 3 );
-    return q == std::string::npos ? url : url.substr( 0, q );
 }
 
 std::vector<std::string> split_dir( const std::string &path )
@@ -169,14 +150,50 @@ std::vector<std::string> split_dir( const std::string &path )
     return out;
 }
 
-/// 设置里的备份目录切成的各段，已剔除空段与 "." / ".."
-std::vector<std::string> path_segments_from_options()
+/// 备份目录切成的各段，已剔除空段与 "." / ".."
+std::vector<std::string> path_segments( const std::string &raw )
 {
-    std::vector<std::string> segs = split_dir( get_option<std::string>( webdav::opt::PATH ) );
+    std::vector<std::string> segs = split_dir( raw );
     segs.erase( std::remove_if( segs.begin(), segs.end(), []( const std::string &s ) {
         return s == "." || s == "..";
     } ), segs.end() );
     return segs;
+}
+
+/// 服务器根地址：scheme://host（末尾不带 "/"）；未填地址时返回空串
+std::string base_url_of( const webdav::profile &p )
+{
+    const std::string host = normalize_host( p.host );
+    if( host.empty() ) {
+        return std::string();
+    }
+    return std::string( p.use_https ? "https://" : "http://" ) + host;
+}
+
+/// 备份目录 URL（末尾带 "/"）
+std::string remote_base_url_of( const webdav::profile &p )
+{
+    std::string u = base_url_of( p );
+    if( u.empty() ) {
+        return std::string();
+    }
+    for( const std::string &seg : path_segments( p.path ) ) {
+        u += "/";
+        u += url_encode( seg );
+    }
+    u += "/";
+    return u;
+}
+
+/// 取 URL 的 scheme://host 部分
+std::string scheme_host( const std::string &url )
+{
+    const size_t p = url.find( "://" );
+    if( p == std::string::npos ) {
+        return std::string();
+    }
+    const size_t q = url.find( '/', p + 3 );
+    return q == std::string::npos ? url : url.substr( 0, q );
 }
 
 std::string timestamp_str()
@@ -223,6 +240,101 @@ std::string tmp_path( const std::string &name )
 }
 
 // ---------------------------------------------------------------------------
+// 配置存储（游戏设置项，见 webdav_backup.h 顶部说明）
+// ---------------------------------------------------------------------------
+
+/// 槽位里各字段在设置项名字里的后缀，顺序与下面 read_slot / write_slot 一致
+const char *const SLOT_FIELD_NAMES[7] = {
+    "NAME", "HOST", "PATH", "USE_HTTPS", "USER", "PASSWORD", "AUTH_DIGEST"
+};
+
+/// 槽位 0 就是设置页上看得见的 WEBDAV_*，槽位 1.. 加序号前缀
+std::string slot_key( int slot, int field )
+{
+    if( slot <= 0 ) {
+        return std::string( "WEBDAV_" ) + SLOT_FIELD_NAMES[field];
+    }
+    return string_format( "WEBDAV_%d_%s", slot, SLOT_FIELD_NAMES[field] );
+}
+
+/// 设置项可能还没注册好（例如极早期的工具代码），一律兜个底
+bool has_option( const std::string &name )
+{
+    return get_options().has_option( name );
+}
+
+std::string get_str( const std::string &name )
+{
+    return has_option( name ) ? get_option<std::string>( name ) : std::string();
+}
+
+bool get_flag( const std::string &name, bool fallback )
+{
+    return has_option( name ) ? get_option<bool>( name ) : fallback;
+}
+
+int get_int( const std::string &name, int fallback )
+{
+    return has_option( name ) ? get_option<int>( name ) : fallback;
+}
+
+void set_opt( const std::string &name, const std::string &value )
+{
+    if( has_option( name ) ) {
+        get_options().get_option( name ).setValue( value );
+    }
+}
+
+/// 一共存了几套配置，至少 1 套（槽位 0 那套可以是空的）
+int slot_count()
+{
+    const int n = get_int( webdav::opt::COUNT, 1 );
+    return std::max( 1, std::min( n, webdav::MAX_PROFILES ) );
+}
+
+webdav::profile read_slot( int slot )
+{
+    webdav::profile p;
+    p.name = get_str( slot_key( slot, 0 ) );
+    p.host = get_str( slot_key( slot, 1 ) );
+    p.path = get_str( slot_key( slot, 2 ) );
+    p.use_https = get_flag( slot_key( slot, 3 ), true );
+    p.user = get_str( slot_key( slot, 4 ) );
+    p.password = get_str( slot_key( slot, 5 ) );
+    p.auth_digest = get_flag( slot_key( slot, 6 ), false );
+    return p;
+}
+
+void write_slot( int slot, const webdav::profile &p )
+{
+    set_opt( slot_key( slot, 0 ), p.name );
+    set_opt( slot_key( slot, 1 ), p.host );
+    set_opt( slot_key( slot, 2 ), p.path );
+    set_opt( slot_key( slot, 3 ), p.use_https ? "true" : "false" );
+    set_opt( slot_key( slot, 4 ), p.user );
+    set_opt( slot_key( slot, 5 ), p.password );
+    set_opt( slot_key( slot, 6 ), p.auth_digest ? "true" : "false" );
+}
+
+/// 把配置写回设置项并落盘
+bool persist( const std::vector<webdav::profile> &ordered, std::string &err )
+{
+    for( int i = 0; i < static_cast<int>( ordered.size() ); i++ ) {
+        write_slot( i, ordered[i] );
+    }
+    // 多余的槽位清空，免得下次增加配置时冒出上上次的残留
+    for( int i = static_cast<int>( ordered.size() ); i < webdav::MAX_PROFILES; i++ ) {
+        write_slot( i, webdav::profile() );
+    }
+    set_opt( webdav::opt::COUNT, std::to_string( static_cast<int>( ordered.size() ) ) );
+    if( !get_options().save() ) {
+        err = _( "保存设置失败，配置可能没有写进 options.json。" );
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // curl 封装
 // ---------------------------------------------------------------------------
 
@@ -266,7 +378,8 @@ struct easy_handle {
     }
 };
 
-bool init_handle( easy_handle &eh, const std::string &url, std::string &err )
+bool init_handle( easy_handle &eh, const std::string &url, const webdav::profile &p,
+                  std::string &err )
 {
     eh.h = curl_easy_init();
     if( !eh.h ) {
@@ -284,14 +397,12 @@ bool init_handle( easy_handle &eh, const std::string &url, std::string &err )
         curl_easy_setopt( eh.h, CURLOPT_SSL_VERIFYPEER, 0L );
         curl_easy_setopt( eh.h, CURLOPT_SSL_VERIFYHOST, 0L );
     }
-    const std::string user = trim_str( get_option<std::string>( webdav::opt::USER ) );
+    const std::string user = trim_str( p.user );
     if( !user.empty() ) {
-        const std::string password = get_option<std::string>( webdav::opt::PASSWORD );
         curl_easy_setopt( eh.h, CURLOPT_USERNAME, user.c_str() );
-        curl_easy_setopt( eh.h, CURLOPT_PASSWORD, password.c_str() );
-        // 设置里只有「是否 Digest」一个开关：开 = 只用 Digest，关 = 只用 Basic
-        const long auth = get_option<bool>( webdav::opt::AUTH_DIGEST )
-                          ? CURLAUTH_DIGEST : CURLAUTH_BASIC;
+        curl_easy_setopt( eh.h, CURLOPT_PASSWORD, p.password.c_str() );
+        // 配置里只有「认证方式」一个开关：Digest 或 Basic，不做自动协商
+        const long auth = p.auth_digest ? CURLAUTH_DIGEST : CURLAUTH_BASIC;
         curl_easy_setopt( eh.h, CURLOPT_HTTPAUTH, auth );
     }
     // 部分 WebDAV 服务（nginx 之类）不支持 Expect: 100-continue，会导致 1 分钟卡顿
@@ -334,17 +445,17 @@ std::string describe( CURLcode res, long code )
 }
 
 /// 逐级 MKCOL，失败也无所谓（目录通常已存在），由后续 PUT 兜底报错
-void ensure_remote_dir()
+void ensure_remote_dir( const webdav::profile &p )
 {
-    std::string cur = base_url_from_options();
+    std::string cur = base_url_of( p );
     if( cur.empty() ) {
         return;
     }
-    for( const std::string &seg : path_segments_from_options() ) {
+    for( const std::string &seg : path_segments( p.path ) ) {
         cur += "/" + url_encode( seg );
         std::string err;
         easy_handle eh;
-        if( !init_handle( eh, cur + "/", err ) ) {
+        if( !init_handle( eh, cur + "/", p, err ) ) {
             return;
         }
         curl_easy_setopt( eh.h, CURLOPT_CUSTOMREQUEST, "MKCOL" );
@@ -600,32 +711,134 @@ bool run_with_spinner( const std::string &title, const work_fn &work, std::strin
 namespace webdav
 {
 
+bool profile::configured() const
+{
+    return !normalize_host( host ).empty();
+}
+
+std::string profile::title() const
+{
+    const std::string n = trim_str( name );
+    return n.empty() ? ( normalize_host( host ).empty() ? _( "未命名配置" ) : host ) : n;
+}
+
+const std::vector<profile> &profiles()
+{
+    static std::vector<profile> cache;
+    const int n = slot_count();
+    cache.clear();
+    cache.reserve( n );
+    for( int i = 0; i < n; i++ ) {
+        cache.push_back( read_slot( i ) );
+    }
+    return cache;
+}
+
+int active_index()
+{
+    return slot_count() > 0 ? 0 : -1;
+}
+
+const profile *active_profile()
+{
+    // 用环形缓冲：调用方可能同时持有几个返回的指针，别让它们互相踩
+    static std::vector<profile> ring( 8 );
+    static size_t pos = 0;
+    if( !has_option( webdav::opt::HOST ) ) {
+        return nullptr;
+    }
+    pos = ( pos + 1 ) % ring.size();
+    ring[pos] = read_slot( 0 );
+    return &ring[pos];
+}
+
+bool set_active_profile( int index, std::string &err )
+{
+    const int n = slot_count();
+    if( index < 0 || index >= n ) {
+        err = _( "配置不存在" );
+        return false;
+    }
+    if( index == 0 ) {
+        return true;
+    }
+    // 当前使用的永远是槽位 0：把目标配置和槽位 0 整组对调，
+    // 这样设置页上看得见的那几项自动就是新配置，不需要额外的同步逻辑。
+    const profile a = read_slot( 0 );
+    const profile b = read_slot( index );
+    std::vector<profile> ordered;
+    ordered.push_back( b );
+    for( int i = 1; i < n; i++ ) {
+        ordered.push_back( i == index ? a : read_slot( i ) );
+    }
+    return persist( ordered, err );
+}
+
+bool save_profiles( const std::vector<profile> &list, int active, std::string &err )
+{
+    if( list.empty() ) {
+        err = _( "至少要保留一套配置。" );
+        return false;
+    }
+    if( static_cast<int>( list.size() ) > MAX_PROFILES ) {
+        err = string_format( _( "最多只能保存 %d 套配置。" ), MAX_PROFILES );
+        return false;
+    }
+    int idx = active;
+    if( idx < 0 || idx >= static_cast<int>( list.size() ) ) {
+        idx = 0;
+    }
+    // list[idx] 放到槽位 0，其余保持原顺序
+    std::vector<profile> ordered;
+    ordered.reserve( list.size() );
+    ordered.push_back( list[idx] );
+    for( int i = 0; i < static_cast<int>( list.size() ); i++ ) {
+        if( i != idx ) {
+            ordered.push_back( list[i] );
+        }
+    }
+    return persist( ordered, err );
+}
+
 bool is_configured()
 {
-    return !opt_host().empty();
+    const profile *p = active_profile();
+    return p != nullptr && p->configured();
+}
+
+std::string remote_base_url( const profile &p )
+{
+    return remote_base_url_of( p );
 }
 
 std::string remote_base_url()
 {
-    std::string u = base_url_from_options();
-    if( u.empty() ) {
-        return std::string();
-    }
-    for( const std::string &seg : path_segments_from_options() ) {
-        u += "/";
-        u += url_encode( seg );
-    }
-    u += "/";
-    return u;
+    const profile *p = active_profile();
+    return p == nullptr ? std::string() : remote_base_url_of( *p );
 }
 
-bool test_connection( std::string &err )
+/// 取当前生效的配置，没有可用配置时把原因写进 err
+static const profile *require_profile( std::string &err )
+{
+    const profile *p = active_profile();
+    if( p == nullptr || !p->configured() ) {
+        err = _( "还没有配置 WebDAV 服务器。" );
+        return nullptr;
+    }
+    return p;
+}
+
+bool test_connection( const profile &p, std::string &err )
 {
     ensure_curl();
-    ensure_remote_dir(); // 顺带建目录，建不成也不影响后面的探测结果
-    const std::string url = remote_base_url();
+    if( !p.configured() ) {
+        err = _( "这套配置还没有填服务器地址。" );
+        return false;
+    }
+    ensure_remote_dir( p ); // 顺带建目录，建不成也不影响后面的探测结果
+    const std::string url = remote_base_url_of( p );
     easy_handle eh;
-    if( !init_handle( eh, url, err ) ) {
+    if( !init_handle( eh, url, p, err ) ) {
         return false;
     }
     static const char *body =
@@ -651,12 +864,26 @@ bool test_connection( std::string &err )
     return false;
 }
 
+bool test_connection( std::string &err )
+{
+    const profile *p = require_profile( err );
+    if( p == nullptr ) {
+        return false;
+    }
+    return test_connection( *p, err );
+}
+
 bool list_files( std::vector<remote_file> &out, std::string &err )
 {
     ensure_curl();
-    const std::string url = remote_base_url();
+    const profile *pp = require_profile( err );
+    if( pp == nullptr ) {
+        return false;
+    }
+    const profile &p = *pp;
+    const std::string url = remote_base_url_of( p );
     easy_handle eh;
-    if( !init_handle( eh, url, err ) ) {
+    if( !init_handle( eh, url, p, err ) ) {
         return false;
     }
     static const char *body =
@@ -713,7 +940,12 @@ bool upload_file( const std::string &local_path, const std::string &remote_name,
                   std::string &err, progress_cb cb )
 {
     ensure_curl();
-    ensure_remote_dir();
+    const profile *pp = require_profile( err );
+    if( pp == nullptr ) {
+        return false;
+    }
+    const profile &p = *pp;
+    ensure_remote_dir( p );
 
     cata::ifstream fin( fs::u8path( local_path ), std::ios::binary );
     if( !fin.is_open() ) {
@@ -728,9 +960,9 @@ bool upload_file( const std::string &local_path, const std::string &remote_name,
         return false;
     }
 
-    const std::string url = remote_base_url() + url_encode( remote_name );
+    const std::string url = remote_base_url_of( p ) + url_encode( remote_name );
     easy_handle eh;
-    if( !init_handle( eh, url, err ) ) {
+    if( !init_handle( eh, url, p, err ) ) {
         return false;
     }
 
@@ -780,6 +1012,10 @@ bool download_file( const remote_file &file, const std::string &local_path,
                     std::string &err, progress_cb cb )
 {
     ensure_curl();
+    const profile *pp = require_profile( err );
+    if( pp == nullptr ) {
+        return false;
+    }
     const fs::path p = fs::u8path( local_path );
     if( p.has_parent_path() ) {
         std::error_code ec;
@@ -792,7 +1028,7 @@ bool download_file( const remote_file &file, const std::string &local_path,
     }
 
     easy_handle eh;
-    if( !init_handle( eh, file.href, err ) ) {
+    if( !init_handle( eh, file.href, *pp, err ) ) {
         return false;
     }
     download_ctx ctx;
@@ -820,9 +1056,13 @@ bool download_file( const remote_file &file, const std::string &local_path,
 bool delete_file( const std::string &remote_name, std::string &err )
 {
     ensure_curl();
-    const std::string url = remote_base_url() + url_encode( remote_name );
+    const profile *pp = require_profile( err );
+    if( pp == nullptr ) {
+        return false;
+    }
+    const std::string url = remote_base_url_of( *pp ) + url_encode( remote_name );
     easy_handle eh;
-    if( !init_handle( eh, url, err ) ) {
+    if( !init_handle( eh, url, *pp, err ) ) {
         return false;
     }
     curl_easy_setopt( eh.h, CURLOPT_CUSTOMREQUEST, "DELETE" );
@@ -1053,8 +1293,214 @@ static bool require_config()
     if( webdav::is_configured() ) {
         return true;
     }
-    popup( _( "还没有配置 WebDAV 服务器。\n请在 设置 → WebDAV云存档 里填写服务器地址、备份目录、账号和密码。" ) );
+    popup( _( "还没有可用的 WebDAV 配置。\n请在「设置 → WebDAV云存档 → 配置列表」里新增一个配置，填好服务器地址、备份目录和账号密码。" ) );
     return false;
+}
+
+/// 密码在界面上只显示星号
+static std::string masked_password( const std::string &s )
+{
+    if( s.empty() ) {
+        return _( "（未设置）" );
+    }
+    return std::string( std::min<size_t>( s.size(), 16 ), '*' );
+}
+
+/// 弹一个单行输入框；用户取消时保持原值
+static void ask_string( const std::string &title, const std::string &desc, std::string &target )
+{
+    string_input_popup sp;
+    sp.title( title ).description( desc ).text( target ).max_length( 200 );
+    const std::string entered = sp.query_string();
+    if( !sp.canceled() ) {
+        target = trim_str( entered );
+    }
+}
+
+/// 编辑一套配置；index = -1 表示新建。返回 true 表示配置列表被改动过
+static bool edit_profile_screen( int index )
+{
+    const std::vector<profile> list = webdav::profiles();
+    const bool is_new = index < 0 || index >= static_cast<int>( list.size() );
+    profile p;
+    if( !is_new ) {
+        p = list[index];
+    }
+    // 槽位 0 永远是当前使用的那套
+    const bool is_current = !is_new && index == 0;
+
+    // 前缀 PF_ 是为了避开 <fcntl.h> 里的 F_TEST / F_GETLK 等宏
+    enum field : int {
+        PF_NAME = 0,
+        PF_HOST,
+        PF_PATH,
+        PF_HTTPS,
+        PF_USER,
+        PF_PASS,
+        PF_DIGEST,
+        PF_USE,
+        PF_TEST,
+        PF_SAVE,
+        PF_DELETE,
+        PF_CANCEL
+    };
+
+    while( true ) {
+        uilist m;
+        if( is_new ) {
+            m.text = _( "新增 WebDAV 配置\n回车修改所选项。填好后选“保存”，保存后会自动切换到这一套。" );
+        } else if( is_current ) {
+            m.text = string_format(
+                         _( "编辑配置：%s（当前使用中）\n回车修改所选项，改完记得“保存”。" ), p.title() );
+        } else {
+            m.text = string_format( _( "编辑配置：%s\n回车修改所选项，改完记得“保存”。" ), p.title() );
+        }
+        m.addentry_col( PF_NAME, true, 'n', _( "名称" ), p.title() );
+        m.addentry_col( PF_HOST, true, 'h', _( "服务器地址" ),
+                        p.host.empty() ? _( "（必填）例：dav.jianguoyun.com" ) : p.host );
+        m.addentry_col( PF_PATH, true, 'p', _( "备份目录" ),
+                        p.path.empty() ? _( "（根目录）" ) : p.path );
+        m.addentry_col( PF_HTTPS, true, 's', _( "使用 HTTPS" ), p.use_https ? _( "是" ) : _( "否" ) );
+        m.addentry_col( PF_USER, true, 'u', _( "用户名" ),
+                        p.user.empty() ? _( "（不认证）" ) : p.user );
+        m.addentry_col( PF_PASS, true, 'w', _( "密码" ), masked_password( p.password ) );
+        m.addentry_col( PF_DIGEST, true, 'a', _( "认证方式" ),
+                        p.auth_digest ? _( "Digest" ) : _( "Basic" ) );
+        m.addentry_col( PF_USE, !is_new && !is_current, 'c', _( "设为当前使用" ),
+                        is_current ? _( "已经在用了" )
+                        : ( is_new ? _( "保存后自动切换" ) : _( "切换到这个服务器" ) ) );
+        m.addentry_col( PF_TEST, true, 't', _( "测试连接" ), _( "用还没保存的内容试一下" ) );
+        m.addentry_col( PF_SAVE, true, 'v', _( "保存" ), "" );
+        m.addentry_col( PF_DELETE, !is_new, 'x',
+                        list.size() <= 1 ? _( "清空此配置" ) : _( "删除此配置" ),
+                        is_new ? _( "新建的配置还没保存" ) : "" );
+        m.addentry_col( PF_CANCEL, true, 0, _( "返回" ), "" );
+        m.query();
+
+        switch( m.ret ) {
+            case PF_NAME:
+                ask_string( _( "名称" ), _( "只是给自己看的标签，例如「坚果云」「家里 NAS」。" ), p.name );
+                break;
+            case PF_HOST:
+                ask_string( _( "服务器地址" ), _( "不要带 http:// 或 https://，端口用冒号跟在后面。\n"
+                                                  "例：dav.jianguoyun.com   或   192.168.1.10:5244" ), p.host );
+                break;
+            case PF_PATH:
+                ask_string( _( "备份目录" ), _( "服务器上存放备份的目录，用 / 分级，程序会自动逐级创建。\n"
+                                                "留空表示放在根目录。例：dav/CDDA_Breeze" ), p.path );
+                break;
+            case PF_HTTPS:
+                p.use_https = !p.use_https;
+                break;
+            case PF_USER:
+                ask_string( _( "用户名" ), _( "留空表示不发送认证信息。" ), p.user );
+                break;
+            case PF_PASS:
+                ask_string( _( "密码" ), _( "坚果云等服务需要填“应用密码”而不是登录密码。\n"
+                                            "密码以明文保存在 config/options.json 里。" ), p.password );
+                break;
+            case PF_DIGEST:
+                p.auth_digest = !p.auth_digest;
+                break;
+            case PF_USE: {
+                if( is_new || is_current ) {
+                    break;
+                }
+                // 顺手把当前编辑的内容一起存下来，免得切过去以后改动丢了
+                std::vector<profile> out = webdav::profiles();
+                out[index] = p;
+                std::string err;
+                if( !webdav::save_profiles( out, index, err ) ) {
+                    popup( _( "切换失败\n%s" ), err );
+                    break;
+                }
+                popup( _( "已切换到：%s" ), p.title() );
+                return true;
+            }
+            case PF_TEST: {
+                if( !p.configured() ) {
+                    popup( _( "请先填写服务器地址。" ) );
+                    break;
+                }
+                const profile probe = p;
+                std::string err;
+                const bool ok = run_with_spinner( _( "正在连接服务器" ), [&probe]( std::string & e ) {
+                    return webdav::test_connection( probe, e );
+                }, err );
+                if( ok ) {
+                    popup( _( "连接成功，服务器可用。" ) );
+                } else {
+                    popup( _( "连接失败\n%s" ), err );
+                }
+                break;
+            }
+            case PF_SAVE: {
+                if( !p.configured() ) {
+                    popup( _( "服务器地址不能为空。" ) );
+                    break;
+                }
+                if( trim_str( p.name ).empty() ) {
+                    p.name = normalize_host( p.host );
+                }
+                std::vector<profile> out = webdav::profiles();
+                int active = 0;
+                if( is_new ) {
+                    if( static_cast<int>( out.size() ) >= MAX_PROFILES ) {
+                        popup( _( "最多只能保存 %d 套配置，请先删掉一个。" ), MAX_PROFILES );
+                        break;
+                    }
+                    out.push_back( p );
+                    // 刚建好的一般就是要用的，保存后直接切过去
+                    active = static_cast<int>( out.size() ) - 1;
+                } else {
+                    out[index] = p;
+                }
+                std::string err;
+                if( !webdav::save_profiles( out, active, err ) ) {
+                    popup( _( "保存失败\n%s" ), err );
+                    break;
+                }
+                if( is_new ) {
+                    popup( _( "已保存并切换到：%s" ), p.title() );
+                }
+                return true;
+            }
+            case PF_DELETE: {
+                if( is_new ) {
+                    break;
+                }
+                std::vector<profile> out = webdav::profiles();
+                if( out.size() <= 1 ) {
+                    if( !query_yn( _( "这是最后一套配置，删除会把它清空（服务器地址、账号、密码都清掉）。\n"
+                                      "云端已有的备份不会被删除。\n\n确定清空？" ) ) ) {
+                        break;
+                    }
+                    out[0] = profile();
+                    std::string err;
+                    if( !webdav::save_profiles( out, 0, err ) ) {
+                        popup( _( "清空失败\n%s" ), err );
+                        break;
+                    }
+                    popup( _( "已清空配置。" ) );
+                    return true;
+                }
+                if( !query_yn( _( "确定删除配置 \"%s\"？\n云端已有的备份不会被删除。" ), p.title() ) ) {
+                    break;
+                }
+                out.erase( out.begin() + index );
+                std::string err;
+                if( !webdav::save_profiles( out, 0, err ) ) {
+                    popup( _( "删除失败\n%s" ), err );
+                    break;
+                }
+                return true;
+            }
+            case PF_CANCEL:
+            case UILIST_CANCEL:
+            default:
+                return false;
+        }
+    }
 }
 
 static std::string pick_world_name()
@@ -1073,6 +1519,95 @@ static std::string pick_world_name()
         return std::string();
     }
     return names[m.ret];
+}
+
+static bool do_switch_profile();
+
+/// 配置列表：列出全部配置，回车编辑；N 新增、C 切换当前使用
+/// 返回 true 表示至少改过一次（改动都已经写盘）
+static bool do_profiles()
+{
+    // 固定 id 跟"第 i 项"分开，避免和列表下标撞车
+    constexpr int NEW_ID = 1000;
+    constexpr int SWITCH_ID = 1001;
+    bool changed = false;
+
+    while( true ) {
+        const std::vector<profile> list = webdav::profiles();
+        const int cur = webdav::active_index();
+        const bool can_add = static_cast<int>( list.size() ) < MAX_PROFILES;
+
+        uilist m;
+        std::string head = string_format(
+                               _( "WebDAV 配置列表\n共 %d 套，带 * 的是当前使用的那一套。\n\n"
+                                  "回车：编辑所选配置    N：新增    C：切换当前使用    ESC：返回" ),
+                               static_cast<int>( list.size() ) );
+        if( list.size() == 1 && !list[0].configured() ) {
+            head += _( "\n\n现在还没有配置过服务器，选第一项填地址和账号即可。" );
+        }
+        m.text = head;
+        for( size_t i = 0; i < list.size(); i++ ) {
+            const bool on = static_cast<int>( i ) == cur;
+            const std::string label = ( on ? "* " : "  " ) + list[i].title();
+            const std::string col = list[i].configured() ? remote_base_url_of( list[i] )
+                                    : _( "（未填服务器地址）" );
+            m.addentry_col( static_cast<int>( i ), true,
+                            i < 9 ? static_cast<int>( '1' ) + static_cast<int>( i ) : 0, label, col );
+        }
+        m.addentry_col( NEW_ID, can_add, 'n', _( "新增配置" ),
+                        can_add ? string_format( _( "最多 %d 套" ), MAX_PROFILES )
+                        : _( "已经到上限了，先删掉一个" ) );
+        m.addentry_col( SWITCH_ID, list.size() > 1, 'c', _( "切换当前使用" ),
+                        list.size() > 1 ? "" : _( "只有一套配置" ) );
+        m.query();
+
+        if( m.ret < 0 ) {
+            return changed;
+        }
+        if( m.ret == NEW_ID ) {
+            changed = edit_profile_screen( -1 ) || changed;
+            continue;
+        }
+        if( m.ret == SWITCH_ID ) {
+            changed = do_switch_profile() || changed;
+            continue;
+        }
+        if( m.ret < static_cast<int>( list.size() ) ) {
+            changed = edit_profile_screen( m.ret ) || changed;
+        }
+    }
+}
+
+/// 切换当前使用的配置；返回 true 表示真的切过去了
+static bool do_switch_profile()
+{
+    const std::vector<profile> list = webdav::profiles();
+    if( list.size() <= 1 ) {
+        popup( _( "只有一套配置，没有可以切换的对象。\n请先在“配置列表”里新增一套。" ) );
+        return false;
+    }
+    const int cur = webdav::active_index();
+
+    uilist m;
+    m.text = _( "切换 WebDAV 配置\n备份、恢复、删除云端备份都作用在所选的配置上。" );
+    for( size_t i = 0; i < list.size(); i++ ) {
+        const bool on = static_cast<int>( i ) == cur;
+        m.addentry_col( static_cast<int>( i ), true,
+                        i < 9 ? static_cast<int>( '1' ) + static_cast<int>( i ) : 0,
+                        ( on ? _( "使用中：" ) : "" ) + list[i].title(),
+                        list[i].configured() ? remote_base_url_of( list[i] ) : _( "（未填服务器地址）" ) );
+    }
+    m.query();
+    if( m.ret < 0 || m.ret >= static_cast<int>( list.size() ) || m.ret == cur ) {
+        return false;
+    }
+    std::string err;
+    if( !webdav::set_active_profile( m.ret, err ) ) {
+        popup( _( "切换失败\n%s" ), err );
+        return false;
+    }
+    popup( _( "已切换到配置：%s" ), list[m.ret].title() );
+    return true;
 }
 
 static void do_test()
@@ -1142,7 +1677,7 @@ static void do_restore( const bool in_game )
     }
 
     uilist m;
-    m.text = _( "选择要恢复的备份" );
+    m.text = string_format( _( "选择要恢复的备份\n来源：%s" ), remote_base_url() );
     for( size_t i = 0; i < files.size(); i++ ) {
         const remote_file &f = files[i];
         std::string label = f.name;
@@ -1282,8 +1817,9 @@ static void do_manage()
         cb.labels = &labels;
 
         uilist m;
-        m.text = _( "管理云端备份\n空格：勾选 / 取消当前项    A：全选 / 全不选\n"
-                    "回车：删除所有勾选项（没勾选就删当前项）    ESC：返回上级菜单" );
+        m.text = string_format( _( "管理云端备份（%s）\n空格：勾选 / 取消当前项    A：全选 / 全不选\n"
+                                   "回车：删除所有勾选项（没勾选就删当前项）    ESC：返回上级菜单" ),
+                                remote_base_url() );
         // key 传 0 = 不分配字母热键，避免和上面的 A / 空格冲突
         for( size_t i = 0; i < files.size(); i++ ) {
             m.addentry( static_cast<int>( i ), true, 0, labels[i] );
@@ -1350,42 +1886,62 @@ void show_menu( const bool in_game )
         C_BACKUP,
         C_RESTORE,
         C_MANAGE,
-        C_SETTINGS
+        C_SWITCH,
+        C_PROFILES
     };
 
-    const bool ready = is_configured();
+    // 切换配置 / 配置列表做完还回到这个菜单，其它操作做完就退出，
+    // 免得备份完手滑又点一次、或恢复完在游戏里乱翻。
+    while( true ) {
+        const std::vector<profile> list = profiles();
+        const int cur = active_index();
+        const bool ready = is_configured();
 
-    uilist menu;
-    menu.text = ready
-                ? string_format( _( "WebDAV 云存档\n当前服务器：%s" ), remote_base_url() )
-                : _( "WebDAV 云存档\n还没有配置服务器，请先选择下面的“服务器设置”。" );
-    menu.addentry( C_TEST, ready, '1', _( "测试服务器连接" ) );
-    menu.addentry( C_BACKUP, ready, '2', _( "备份存档到云端" ) );
-    menu.addentry( C_RESTORE, ready, '3', _( "从云端恢复存档" ) );
-    menu.addentry( C_MANAGE, ready, '4', _( "管理云端备份（删除）" ) );
-    menu.addentry( C_SETTINGS, true, '5', _( "服务器设置（地址 / 账号 / 密码）" ) );
-    menu.query();
+        uilist menu;
+        if( ready ) {
+            menu.text = string_format(
+                            _( "WebDAV 云存档\n当前配置：%s（共 %d 套）\n%s" ),
+                            list[cur].title(), static_cast<int>( list.size() ), remote_base_url() );
+        } else {
+            menu.text = _( "WebDAV 云存档\n当前配置还没有填服务器地址，请到“配置列表”里补上。" );
+        }
+        menu.addentry( C_TEST, ready, '1', _( "测试服务器连接" ) );
+        menu.addentry( C_BACKUP, ready, '2', _( "备份存档到云端" ) );
+        menu.addentry( C_RESTORE, ready, '3', _( "从云端恢复存档" ) );
+        menu.addentry( C_MANAGE, ready, '4', _( "管理云端备份（删除）" ) );
+        menu.addentry( C_SWITCH, list.size() > 1, '5', _( "切换配置" ) );
+        menu.addentry( C_PROFILES, true, '6', _( "配置列表（新增 / 编辑 / 切换 / 删除）" ) );
+        menu.query();
 
-    switch( menu.ret ) {
-        case C_TEST:
-            do_test();
-            break;
-        case C_BACKUP:
-            do_backup( in_game );
-            break;
-        case C_RESTORE:
-            do_restore( in_game );
-            break;
-        case C_MANAGE:
-            do_manage();
-            break;
-        case C_SETTINGS:
-            // 直接跳到设置界面，改完点返回即自动保存
-            get_options().show( in_game );
-            break;
-        default:
-            break;
+        switch( menu.ret ) {
+            case C_TEST:
+                do_test();
+                return;
+            case C_BACKUP:
+                do_backup( in_game );
+                return;
+            case C_RESTORE:
+                do_restore( in_game );
+                return;
+            case C_MANAGE:
+                do_manage();
+                return;
+            case C_SWITCH:
+                do_switch_profile();
+                break;
+            case C_PROFILES:
+                do_profiles();
+                break;
+            default:
+                return;
+        }
     }
+}
+
+bool show_profile_list()
+{
+    ensure_curl();
+    return do_profiles();
 }
 
 } // namespace webdav
