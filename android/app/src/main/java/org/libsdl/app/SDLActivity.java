@@ -26,6 +26,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
 import android.text.Editable;
 import android.text.InputType;
@@ -545,41 +546,62 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         }
     }
 
+    // 软键盘开关按钮是"切换"语义，长按连发会不停显示/隐藏键盘，因此不参与连发。
+    private boolean isRepeatableButton(Button button) {
+        return !"键盘".equals(button.getText().toString());
+    }
+
+    /**
+     * 游戏内自定义按键的触摸处理：
+     * - 短按：照旧只触发一次；
+     * - 长按：超过系统长按阈值后按固定间隔重复触发同一个按键，等价于连续点按。
+     * 勾选了"快速连发"的按钮沿用原来的快速节奏（200ms 起、80ms 一次），
+     * 未勾选的按钮也支持长按连发，只是起步更慢（系统长按阈值，通常 500ms）、间隔 100ms。
+     * 因此属性面板里的那个复选框现在是"节奏快慢"，不再是"开/关连发"。
+     */
     @SuppressLint("ClickableViewAccessibility")
     private void attachPlayListener(final Button button,
                                     final boolean rapidFire) {
-        final Handler handler = new Handler();
-        final Runnable[] rapidFireRef = new Runnable[1];
+        final Handler handler = new Handler(Looper.getMainLooper());
+        final Runnable[] repeatRef = new Runnable[1];
         final boolean[] firing = {false};
+        final long initialDelay = rapidFire ? 200 : ViewConfiguration.getLongPressTimeout();
+        final long repeatInterval = rapidFire ? 80 : 100;
 
         button.setOnTouchListener(new View.OnTouchListener() {
+            private void stopRepeating() {
+                if (repeatRef[0] != null) {
+                    handler.removeCallbacks(repeatRef[0]);
+                    repeatRef[0] = null;
+                }
+            }
+
             @Override
             public boolean onTouch(View v, MotionEvent event) {
                 switch (event.getAction()) {
                     case MotionEvent.ACTION_DOWN:
                         firing[0] = true;
+                        stopRepeating();
                         performButtonClick(button);
-                        if (rapidFire) {
-                            rapidFireRef[0] = new Runnable() {
+                        if (isRepeatableButton(button)) {
+                            repeatRef[0] = new Runnable() {
                                 @Override
                                 public void run() {
-                                    if (firing[0]) {
-                                        performButtonClick(button);
-                                        handler.postDelayed(this, 80);
+                                    if (!firing[0]) {
+                                        return;
                                     }
+                                    performButtonClick(button);
+                                    handler.postDelayed(this, repeatInterval);
                                 }
                             };
-                            handler.postDelayed(rapidFireRef[0], 200);
+                            handler.postDelayed(repeatRef[0], initialDelay);
                         }
                         break;
 
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
                         firing[0] = false;
-                        if (rapidFireRef[0] != null) {
-                            handler.removeCallbacks(rapidFireRef[0]);
-                            rapidFireRef[0] = null;
-                        }
+                        stopRepeating();
                         break;
 
                     default:
@@ -676,7 +698,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
         // --- Rapid fire ---
         final CheckBox rapidFireCheck = new CheckBox(this);
-        rapidFireCheck.setText("连发模式（按住持续触发）");
+        rapidFireCheck.setText("快速连发（200ms 起、每 80ms 一次）\n不勾选也会长按连发，只是稍慢");
         rapidFireCheck.setChecked(rapidFire[0]);
         rapidFireCheck.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override

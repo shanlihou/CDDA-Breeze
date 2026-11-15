@@ -114,6 +114,7 @@
 #include "ui_manager.h"
 #include "units.h"
 #include "units_utility.h"
+#include "veh_appliance.h"
 #include "veh_type.h"
 #include "vehicle.h"
 #include "vitamin.h"
@@ -234,6 +235,7 @@ std::string enum_to_string<debug_menu::debug_menu_index>( debug_menu::debug_menu
         case debug_menu::debug_menu_index::GENERATE_EFFECT_LIST: return "GENERATE_EFFECT_LIST";
         case debug_menu::debug_menu_index::ACTIVATE_EOC: return "ACTIVATE_EOC";
         case debug_menu::debug_menu_index::EXPORT_OVERMAP_SPECIAL: return "EXPORT_OVERMAP_SPECIAL";
+        case debug_menu::debug_menu_index::SPAWN_COLD_ROOM_SAMPLE: return "SPAWN_COLD_ROOM_SAMPLE";
         // *INDENT-ON*
         case debug_menu::debug_menu_index::last:
             break;
@@ -560,6 +562,7 @@ static int map_uilist()
         { uilist_entry( debug_menu_index::NESTED_MAPGEN, true, 'n', _( "Spawn nested mapgen" ) ) },
         { uilist_entry( debug_menu_index::EDIT_CAMP_LARDER, true, 'l', _( "Edit the faction camp larder" ) ) },
         { uilist_entry( debug_menu_index::EXPORT_OVERMAP_SPECIAL, true, 'E', "导出大地图特殊地点")},
+        { uilist_entry( debug_menu_index::SPAWN_COLD_ROOM_SAMPLE, true, 'c', "生成冷库样例（分体空调）")},
     };
 
     return uilist( _( "Map…" ), uilist_initializer );
@@ -3935,6 +3938,106 @@ static void debug_search_furniture()
                         stats ? &*stats : nullptr );
 }
 
+// ——— 冷库样例（调试教学用）———
+// 一键生成一座“开箱即用”的分体式空调冷库，方便在新建存档里直接看清楚正确结构：
+// 混凝土墙围出的 3×3 密闭房间 + 装在南墙上的分体式空调（制冷侧朝屋内、废热排到墙外走道）
+// + 墙内布线 + 大蓄电池（相邻自动并网、已充满）+ 几份食物用来观察冻结。
+//
+// 布局（相对所选左上角，5 格宽 × 6 格高，z 层不变）：
+//
+//        x=0 1 2 3 4
+//   y=0   # # # # #
+//   y=1   # . . . #
+//   y=2   # . . . #     # 混凝土墙   . 地板
+//   y=3   # . . . #     A 分体式空调（装在墙格上，制冷侧朝北=屋内，废热朝南=走道）
+//   y=4   # W A D #     W 墙内布线   D 木门（关着即密封）
+//   y=5   . B . . .     B 大蓄电池（走道里，与布线相邻自动并网）
+//
+// 之所以把空调放在“墙体格”上、冷热两侧各留一格可通行：冷气场只会被地形/家具挡住，
+// 载具（包括车门）挡不住，所以真正起作用的隔断必须是这一格墙。
+static void debug_spawn_cold_storage_sample()
+{
+    map &here = get_map();
+
+    static const ter_str_id t_concrete_wall( "t_concrete_wall" );
+    static const ter_str_id t_floor( "t_floor" );
+    static const ter_str_id t_door_c( "t_door_c" );
+    static const furn_str_id f_null( "f_null" );
+    static const itype_id itype_battery( "battery" );
+    static const itype_id it_meat( "meat" );
+    static const itype_id it_apple( "apple" );
+    static const itype_id it_bread( "bread" );
+    static const itype_id it_thermometer( "thermometer" );
+    static const vpart_id vpart_sample_ac( "ap_split_air_conditioner" );
+    static const vpart_id vpart_sample_wiring( "ap_wall_wiring" );
+    static const vpart_id vpart_sample_battery( "ap_battery_large" );
+
+    popup( _( "选择冷库样例的【左上角】位置（样例占 5 格宽 × 6 格高，保持当前 z 层）。\n"
+              "范围内的地形与家具会被覆盖，地面物品保留。" ) );
+    const std::optional<tripoint> chosen = g->look_around();
+    if( !chosen ) {
+        return;
+    }
+    const tripoint origin = *chosen;
+    const auto at = [&origin]( int dx, int dy ) {
+        return origin + tripoint( dx, dy, 0 );
+    };
+
+    // 1. 铺地形：x0..4 × y0..4 是房间与墙，y=5 是墙外走道
+    for( int dy = 0; dy <= 5; dy++ ) {
+        for( int dx = 0; dx <= 4; dx++ ) {
+            const tripoint p = at( dx, dy );
+            here.furn_set( p, f_null );
+            const bool is_wall = dy <= 4 && ( dx == 0 || dx == 4 || dy == 0 || dy == 4 );
+            here.ter_set( p, is_wall ? t_concrete_wall : t_floor );
+        }
+    }
+    here.ter_set( at( 3, 4 ), t_door_c );
+
+    // 2. 装空调：墙体格 (2,4)，制冷侧朝北（屋内 2,3），废热朝南（走道 2,5）。
+    //    place_appliance 会自动与四邻的家电/布线建立电网连接。
+    place_appliance( at( 2, 4 ), vpart_sample_ac, std::nullopt, 270_degrees );
+
+    // 3. 预置为【冷冻】模式并开机。模式号存在部件物品的 appliance_mode 变量里，
+    //    与 JSON 里 appliance_modes 的顺序一致：0=舒适 1=冷藏 2=冷冻。
+    if( const optional_vpart_position vp = here.veh_at( at( 2, 4 ) ) ) {
+        vehicle &veh = vp->vehicle();
+        vehicle_part &pt = veh.part( static_cast<int>( vp->part_index() ) );
+        pt.get_base().set_var( "appliance_mode", 2 );
+        pt.enabled = true;
+    }
+
+    // 4. 墙内布线 + 大蓄电池：布线贴墙 (1,4)，电池在走道 (1,5)，相邻即自动并网。
+    //    电池格不要放在 (2,5)——那是空调排废热的一格，也别堵住门口 (3,5)。
+    place_appliance( at( 1, 4 ), vpart_sample_wiring );
+    place_appliance( at( 1, 5 ), vpart_sample_battery );
+    if( const optional_vpart_position vp = here.veh_at( at( 1, 5 ) ) ) {
+        vehicle_part &pt = vp->vehicle().part( static_cast<int>( vp->part_index() ) );
+        // 直接按容量充满（qty < 0 = 满）。不能用 vehicle::fuel_capacity()：
+        // 空电池的 ammo_current() 还不是 "battery"，那边会算出 0，充进去等于没充。
+        pt.ammo_set( itype_battery, -1 );
+    }
+
+    // 5. 屋内放几份食物和温度计，方便观察降温/冻结
+    here.add_item_or_charges( at( 1, 1 ), item( it_meat ) );
+    here.add_item_or_charges( at( 2, 1 ), item( it_meat ) );
+    here.add_item_or_charges( at( 3, 1 ), item( it_apple ) );
+    here.add_item_or_charges( at( 3, 2 ), item( it_bread ) );
+    here.add_item_or_charges( at( 3, 3 ), item( it_thermometer ) );
+
+    here.invalidate_map_cache( origin.z );
+    add_msg( m_good, _( "冷库样例已生成。" ) );
+
+    popup( _( "冷库样例已生成。\n\n"
+              "· 3×3 房间被混凝土墙和木门封住。关着门冷气出不去，打开门冷气就会漏出去——可以试试。\n"
+              "· 南墙上的青色 A 是分体式空调：制冷侧朝屋内，废热排在墙外走道，中间隔着一格真正的墙。\n"
+              "· 墙上 W 是墙内布线，走道里的 B 是大蓄电池（100 MJ），已接好线并充满。\n"
+              "· 空调已开机并设为【冷冻】模式（500 W），几回合内屋内就会起冷雾。\n"
+              "· 对着空调按 e 打开家电菜单可开关；按 M 换模式（必须先关机）。\n"
+              "· 屋内放了肉、苹果、面包和温度计，几个小时后再看看有没有结冰。\n\n"
+              "提示：地面层的房间不算“室内”，温度基线随天气走；挖到地下室则恒温 6 ℃，冻得更狠。" ) );
+}
+
 void debug()
 {
     bool debug_menu_has_hotkey = hotkey_for_action( ACTION_DEBUG,
@@ -4529,6 +4632,9 @@ void debug()
         case debug_menu_index::QUICKLOAD:
             // 确认框已经移到 game::quickload() 内部，这里不要再问一次。
             g->quickload();
+            break;
+        case debug_menu_index::SPAWN_COLD_ROOM_SAMPLE:
+            debug_spawn_cold_storage_sample();
             break;
         case debug_menu_index::EXPORT_OVERMAP_SPECIAL: {
             // 1. 让玩家选择两个点作为范围
