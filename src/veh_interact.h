@@ -52,7 +52,7 @@ class veh_interact
         using part_selector = std::function<bool( const vehicle_part &pt )>;
 
     public:
-        static player_activity run( vehicle &veh, const point &p );
+        static player_activity run( vehicle &veh, const point &p, int deck = 0 );
 
         /** Prompt for a part matching the selector function */
         static vehicle_part &select_part( const vehicle &veh, const part_selector &sel,
@@ -61,12 +61,14 @@ class veh_interact
         static void complete_vehicle( Character &you );
 
     private:
-        explicit veh_interact( vehicle &veh, const point &p = point_zero );
+        explicit veh_interact( vehicle &veh, const point &p = point_zero, int deck = 0 );
         ~veh_interact();
 
         item_location target;
 
         point dd = point_zero;
+        /* 当前正在编辑的层级，0 为最低层 */
+        int edit_deck = 0;
         /* starting offset for vehicle parts description display and max offset for scrolling */
         int start_at = 0;
         int start_limit = 0;
@@ -169,6 +171,10 @@ class veh_interact
         void do_change_shape();
         void do_assign_crew();
         void do_relabel();
+        // 载具蓝图：把整辆车导出成 JSON 蓝图文件。
+        // 导入（从蓝图生成新车）在主菜单的「世界」页里做——载具界面里玩家必然站在车上/车边，
+        // 脚下不可能有空地放新车。
+        void do_export_json();
         /*@}*/
 
         /**

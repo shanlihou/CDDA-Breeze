@@ -666,6 +666,7 @@ std::string io::enum_to_string<holiday>( holiday data )
         case holiday::halloween:        return "halloween";
         case holiday::thanksgiving:     return "thanksgiving";
         case holiday::christmas:        return "christmas";
+        case holiday::mid_autumn:       return "mid_autumn";
             // *INDENT-ON*
         case holiday::num_holiday:
             break;
@@ -702,6 +703,130 @@ static bool is_easter( int day, int month, int year )
     return false;
 }
 
+static bool get_local_calendar_time( std::time_t time, std::tm &local_time )
+{
+    const std::time_t current_time = time == 0 ? std::time( nullptr ) : time;
+#if defined(_WIN32)
+    return localtime_s( &local_time, &current_time ) == 0;
+#else
+    return localtime_r( &current_time, &local_time ) != nullptr;
+#endif
+}
+
+/* 中秋（农历八月十五）数据表 —— 全项目唯一的判定来源。
+ * DDA 的 holiday 枚举只认公历固定月日的西方节日，中秋按农历走、每年公历日期都不同，
+ * 没法用固定月日表达，所以这里用一张离线生成的表：数值 = 「当年中秋距该年 9 月 1 日的天数」。
+ * 表由 tools/lunar_mid_autumn.py 用 Meeus 天文算法（朔望 + 太阳视黄经定冬至/中气，
+ * 闰月按「两冬至月之间第一个无中气之月」规则）生成，覆盖 1900-2100；
+ * 已用 2011-2026 全部中秋日期及 1995 闰八月等特殊年份核对。
+ * 取值范围 6..36，即 9/7 至 10/7（2026 年为 24，即 9 月 25 日）。 */
+static constexpr int mid_autumn_first_year = 1900;
+static constexpr int mid_autumn_last_year = 2100;
+static const int mid_autumn_offsets[] = {
+    7, 26, 15, 34, 23, 12, 31, 21,  9, 27, 17, 35, 24, 14, 33, 22,
+    11, 29, 18,  7, 25, 15, 34, 24, 12, 31, 20,  9, 27, 16, 35, 25,
+    14, 33, 22, 11, 29, 18,  7, 26, 15, 34, 23, 13, 30, 19,  9, 28,
+    16, 35, 25, 14, 32, 21, 10, 29, 18,  7, 26, 16, 34, 23, 12, 31,
+    19,  9, 28, 17, 35, 25, 14, 32, 21, 10, 29, 19,  7, 26, 16, 34,
+    22, 11, 30, 20,  9, 28, 17, 36, 24, 13, 32, 21, 10, 29, 19,  8,
+    26, 15, 34, 23, 11, 30, 20, 10, 27, 17, 35, 24, 13, 32, 21, 11,
+    29, 18,  7, 26, 14, 33, 23, 12, 30, 20,  9, 28, 16, 35, 24, 14,
+    32, 21, 11, 30, 18,  7, 26, 15, 33, 23, 12, 31, 19,  9, 27, 16,
+    34, 24, 14, 33, 21, 10, 29, 18,  6, 25, 15, 34, 23, 12, 31, 20,
+    8, 27, 16, 35, 24, 14, 32, 22, 10, 28, 18,  7, 25, 15, 34, 23,
+    11, 30, 19,  9, 27, 16, 35, 25, 13, 32, 21, 10, 28, 17,  7, 26,
+    15, 34, 23, 12, 29, 19,  8, 28, 17,
+};
+
+// 中秋假期窗口长度：官方一般放中秋当天及随后两天，这里统一按 3 天计算，
+// 既用于节日外观判定，也用于「今年是否已送过月饼」的年度标记。
+static constexpr int mid_autumn_holiday_days = 3;
+
+// 由农历表反推当年中秋的公历月日；表范围外返回 false。
+static bool mid_autumn_month_day( int year, int &month, int &day )
+{
+    if( year < mid_autumn_first_year || year > mid_autumn_last_year ) {
+        return false;
+    }
+    const int offset = mid_autumn_offsets[year - mid_autumn_first_year];
+    if( offset < 30 ) {
+        // 9/1 记为 0，故 9 月的日 = offset + 1（9/7 -> 6 -> 9/7）
+        month = 9;
+        day = offset + 1;
+    } else {
+        // 10/1 记为 30，故 10 月的日 = offset - 29（10/1 -> 30 -> 10/1）
+        month = 10;
+        day = offset - 29;
+    }
+    return true;
+}
+
+static bool mid_autumn_is_leap_year( int year )
+{
+    return ( year % 4 == 0 && year % 100 != 0 ) || year % 400 == 0;
+}
+
+// 当年 1 月 1 日起算的日序，用于跨月比较（中秋可能落在 9 月末，假期窗口会进到 10 月）。
+static int mid_autumn_day_of_year( int year, int month, int day )
+{
+    static const int days_before_month[] = {
+        0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334
+    };
+    int ret = days_before_month[month - 1] + day;
+    if( month > 2 && mid_autumn_is_leap_year( year ) ) {
+        ret += 1;
+    }
+    return ret;
+}
+
+static bool is_mid_autumn_holiday_window( int year, int month, int day )
+{
+    int holiday_month = 0;
+    int holiday_day = 0;
+    if( !mid_autumn_month_day( year, holiday_month, holiday_day ) ) {
+        return false;
+    }
+    const int today = mid_autumn_day_of_year( year, month, day );
+    const int start = mid_autumn_day_of_year( year, holiday_month, holiday_day );
+    return today >= start && today < start + mid_autumn_holiday_days;
+}
+
+bool is_mid_autumn_holiday( std::time_t time )
+{
+    std::tm local_time = {};
+    if( !get_local_calendar_time( time, local_time ) ) {
+        return false;
+    }
+    int holiday_month = 0;
+    int holiday_day = 0;
+    if( !mid_autumn_month_day( local_time.tm_year + 1900, holiday_month, holiday_day ) ) {
+        return false;
+    }
+    return local_time.tm_mon + 1 == holiday_month && local_time.tm_mday == holiday_day;
+}
+
+int mid_autumn_year( std::time_t time )
+{
+    std::tm local_time = {};
+    if( !get_local_calendar_time( time, local_time ) ) {
+        return 0;
+    }
+    return local_time.tm_year + 1900;
+}
+
+int get_mid_autumn_holiday_year( std::time_t time )
+{
+    std::tm local_time = {};
+    if( !get_local_calendar_time( time, local_time ) ) {
+        return 0;
+    }
+    const int year = local_time.tm_year + 1900;
+    if( !is_mid_autumn_holiday_window( year, local_time.tm_mon + 1, local_time.tm_mday ) ) {
+        return 0;
+    }
+    return year;
+}
+
 holiday get_holiday_from_time( std::time_t time, bool force_refresh )
 {
     static holiday cached_holiday = holiday::none;
@@ -716,26 +841,8 @@ holiday get_holiday_from_time( std::time_t time, bool force_refresh )
 
     is_cached = true;
 
-    bool success = false;
-
-    std::tm local_time;
-    std::time_t current_time = time == 0 ? std::time( nullptr ) : time;
-
-    /* necessary to pass LGTM, as threadsafe version of localtime differs by platform */
-#if defined(_WIN32)
-
-    errno_t err = localtime_s( &local_time, &current_time );
-    if( err == 0 ) {
-        success = true;
-    }
-
-#else
-
-    success = !!localtime_r( &current_time, &local_time );
-
-#endif
-
-    if( success ) {
+    std::tm local_time = {};
+    if( get_local_calendar_time( time, local_time ) ) {
 
         const int month = local_time.tm_mon + 1;
         const int day = local_time.tm_mday;
@@ -753,6 +860,9 @@ holiday get_holiday_from_time( std::time_t time, bool force_refresh )
             return cached_holiday;
         } else if( month == 7 && day == 4 ) {
             cached_holiday = holiday::independence_day;
+            return cached_holiday;
+        } else if( is_mid_autumn_holiday_window( year, month, day ) ) {
+            cached_holiday = holiday::mid_autumn;
             return cached_holiday;
         }
         // 13 days seems appropriate for Halloween

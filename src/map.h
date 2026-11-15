@@ -58,6 +58,7 @@ class computer;
 class field;
 class field_entry;
 class item_location;
+class JsonObject;
 class mapgendata;
 class monster;
 class optional_vpart_position;
@@ -355,6 +356,10 @@ class map
         void set_outside_cache_dirty( int zlev );
         void set_floor_cache_dirty( int zlev );
         void set_pathfinding_cache_dirty( int zlev );
+        // Invalidate a single submap of zlev, identified by its submap grid position
+        void set_pathfinding_cache_dirty( int zlev, const point &sm );
+        // Invalidate the submap containing p, without touching the rest of the level
+        void set_pathfinding_cache_dirty( const tripoint &p );
         void set_visitable_zones_cache_dirty(bool dirty = true) {
             visitable_cache_dirty = dirty;
         };
@@ -364,7 +369,7 @@ class map
         /*@}*/
 
         void set_memory_seen_cache_dirty( const tripoint &p );
-        void invalidate_map_cache( int zlev );
+        void invalidate_map_cache( int zlev, bool pathfinding = true );
 
         bool check_seen_cache( const tripoint &p ) const {
             std::bitset<MAPSIZE_X *MAPSIZE_Y> &memory_seen_cache =
@@ -1757,6 +1762,13 @@ class map
         vehicle *add_vehicle( const vproto_id &type, const point &p, const units::angle &dir,
                               int init_veh_fuel = -1, int init_veh_status = -1,
                               bool merge_wrecks = true, const std::string &faction = "", bool may_spawn_locked = true );
+        /**
+         * 用一段存档格式的载具 JSON（vehicle::serialize 的产物）在 p 处生成一辆**全新的**载具。
+         * 与 add_vehicle 走完全相同的落位 / 碰撞检查 / 缓存注册流程，但不去动任何已有的载具。
+         * p 为地图内局部坐标；朝向沿用蓝图里记录的方向。
+         * 返回 nullptr 表示：JSON 解析失败、蓝图没有部件，或者落点被占用（有水 / 有别的车）。
+         */
+        vehicle *add_vehicle_from_json( const JsonObject &vdata, const tripoint &p );
         // Light/transparency
         float light_transparency( const tripoint &p ) const;
         // Assumes 0,0 is light map center
@@ -1933,6 +1945,14 @@ class map
          * @param shift The amount shifting in submap, the same as go into @ref shift.
          */
         void shift_traps( const tripoint &shift );
+
+        /**
+         * Shift the per-tile pathfinding cache arrays of every z-level to match a map
+         * window shift of @p shift submaps.  The caches are indexed by map window
+         * position, so without this they would have to be invalidated wholesale on
+         * every map shift (map::loadn used to force that for all 21 z-levels).
+         */
+        void shift_pathfinding_cache( const point &shift );
 
         void copy_grid( const tripoint &to, const tripoint &from );
         void draw_map( mapgendata &dat );
@@ -2260,6 +2280,8 @@ class map
         const pathfinding_cache &get_pathfinding_cache_ref( int zlev ) const;
 
         void update_pathfinding_cache( int zlev ) const;
+        // Recompute the cached move cost and special flags of a single submap
+        void update_pathfinding_cache_submap( int zlev, int smx, int smy ) const;
 
         void update_visibility_cache( int zlev );
         const visibility_variables &get_visibility_variables_cache() const;

@@ -81,6 +81,7 @@ static const efftype_id effect_bouldering("bouldering");
 static const efftype_id effect_controlled("controlled");
 static const efftype_id effect_crushed("crushed");
 static const efftype_id effect_deaf("deaf");
+static const efftype_id effect_dermatik("dermatik");
 static const efftype_id effect_docile("docile");
 static const efftype_id effect_downed("downed");
 static const efftype_id effect_dripping_mechanical_fluid("dripping_mechanical_fluid");
@@ -138,8 +139,13 @@ static const mfaction_str_id monfaction_acid_ant("acid_ant");
 static const mfaction_str_id monfaction_ant("ant");
 static const mfaction_str_id monfaction_bee("bee");
 static const mfaction_str_id monfaction_dog("dog");
+static const mfaction_str_id monfaction_hive_rejected("hive_rejected");
 static const mfaction_str_id monfaction_nether_player_hate("nether_player_hate");
 static const mfaction_str_id monfaction_wasp("wasp");
+
+static const mongroup_id DERMATIK_HIVE_REJECTION_TARGETS("DERMATIK_HIVE_REJECTION_TARGETS");
+
+static const mtype_id mon_dermatik_larva("mon_dermatik_larva");
 
 static const species_id species_AMPHIBIAN("AMPHIBIAN");
 static const species_id species_CYBORG("CYBORG");
@@ -571,32 +577,38 @@ void monster::try_reproduce()
 
 void monster::refill_udders()
 {
-    if (type->starting_ammo.empty()) {
-        debugmsg("monster %s has no starting ammo to refill udders", get_name());
+    if( type->starting_ammo.empty() ) {
+        debugmsg( "%s 的初始弹药为空，无法补充可挤产物", get_name() );
         return;
     }
-    if (ammo.empty()) {
+    if( ammo.empty() ) {
         // legacy animals got empty ammo map, fill them up now if needed.
         ammo[type->starting_ammo.begin()->first] = type->starting_ammo.begin()->second;
     }
-    auto current_milk = ammo.find(itype_milk_raw);
-    if (current_milk == ammo.end()) {
-        current_milk = ammo.find(itype_milk);
-        if (current_milk != ammo.end()) {
+    auto current_milk = ammo.find( itype_milk_raw );
+    if( current_milk == ammo.end() ) {
+        current_milk = ammo.find( itype_milk );
+        if( current_milk != ammo.end() ) {
             // take this opportunity to update milk udders to raw_milk
             ammo[itype_milk_raw] = current_milk->second;
             // Erase old key-value from map
-            ammo.erase(current_milk);
+            ammo.erase( current_milk );
+            current_milk = ammo.find( itype_milk_raw );
         }
     }
-    // if we got here, we got milk.
-    if (current_milk->second == type->starting_ammo.begin()->second) {
+    if( current_milk == ammo.end() ) {
+        current_milk = ammo.find( type->starting_ammo.begin()->first );
+        if( current_milk == ammo.end() ) {
+            return;
+        }
+    }
+    if( current_milk->second == type->starting_ammo.begin()->second ) {
         // already full up
         return;
     }
-    if (calendar::turn - udder_timer > 1_days) {
+    if( calendar::turn - udder_timer > 1_days ) {
         // no point granularizing this really, you milk once a day.
-        ammo.begin()->second = type->starting_ammo.begin()->second;
+        current_milk->second = type->starting_ammo.begin()->second;
         udder_timer = calendar::turn;
     }
 }
@@ -1679,6 +1691,9 @@ monster_attitude monster::attitude(const Character* u) const
     if (u != nullptr) {
         if (faction == monfaction_bee) {
             if (u->has_trait(trait_BEE)) {
+                if (u->get_effect_dur(effect_dermatik) > 60_turns) {
+                    return MATT_ATTACK;
+                }
                 return MATT_FRIEND;
             }
             else if (u->has_trait(trait_FLOWERS)) {
@@ -3121,6 +3136,12 @@ void monster::die(Creature* nkiller)
         break;
     }
 
+    // 处理怪物 JSON 的 on_death 里其它死亡触发（例如额外生成怪物）。
+    // 放在尸体处理之后、物品掉落之前，与上游的先后顺序一致。
+    for (const auto& deathfunction : type->on_death) {
+        deathfunction(*this);
+    }
+
     if (death_drops) {
         // Drop items stored in optionals
         move_special_item_to_inv(tack_item);
@@ -3148,7 +3169,11 @@ void monster::die(Creature* nkiller)
             if (it.has_var("DESTROY_ITEM_ON_MON_DEATH")) {
                 continue;
             }
-            if (corpse) {
+            // 尸体主口袋有 150 L 单件上限（corpses.json 的 max_item_volume），而
+            // force_insert_item 不做任何检查——超限物品（如 210 L 的 55gal_drum，
+            // 可经 sewer 死亡掉落组刷出）会在下次读档时被 item_contents::combine
+            // 拒之门外（"cannot fit into pocket while loading"）。塞不下就掉在原地。
+            if (corpse && corpse->can_force_insert(it, item_pocket::pocket_type::CONTAINER)) {
                 corpse->force_insert_item(it, item_pocket::pocket_type::CONTAINER);
             }
             else {
@@ -3310,7 +3335,12 @@ void monster::drop_items_on_death(item* corpse)
 
         // add stuff that could be worn or strapped to the creature
         if (it.is_armor()) {
-            corpse->force_insert_item(it, item_pocket::pocket_type::CONTAINER);
+            // 与 monster::die 的 inv 循环同理：塞不进尸体就别硬塞，掉在原地
+            if (corpse->can_force_insert(it, item_pocket::pocket_type::CONTAINER)) {
+                corpse->force_insert_item(it, item_pocket::pocket_type::CONTAINER);
+            } else {
+                get_map().add_item_or_charges(pos(), it);
+            }
         }
     }
 
@@ -3334,7 +3364,12 @@ void monster::drop_items_on_death(item* corpse)
                 current_best.second->insert_item(it);
             }
             else {
-                corpse->force_insert_item(it, item_pocket::pocket_type::CONTAINER);
+                // 没有可用口袋时兜底也塞进尸体，但同样要先过容积检查，塞不下就掉在原地
+                if (corpse->can_force_insert(it, item_pocket::pocket_type::CONTAINER)) {
+                    corpse->force_insert_item(it, item_pocket::pocket_type::CONTAINER);
+                } else {
+                    get_map().add_item_or_charges(pos(), it);
+                }
             }
         }
     }
@@ -3432,6 +3467,30 @@ void monster::process_one_effect(effect& it, bool is_new)
         if (id == effect_bleed) {
             // monsters are simplified so they just take damage from bleeding
             apply_damage(it.get_source().resolve_creature(), bodypart_id("torso"), 1);
+        }
+    }
+    else if (id == effect_dermatik) {
+        if (type->bloodType().obj().has_acid) {
+            it.set_duration(0_turns);
+        } else if (it.get_duration() > 1_days) {
+            const int num_larvae = rng(1, std::min(3, get_hp_max() / 40 + 1));
+            for (int i = 0; i < num_larvae; i++) {
+                g->place_critter_around(mon_dermatik_larva, pos(), 1);
+            }
+            apply_damage(it.get_source().resolve_creature(), bodypart_id("torso"),
+                rng(2, 4) * num_larvae);
+            add_msg_if_player_sees(*this, m_bad,
+                "%s 的身体裂开了，几只幼虫钻了出来。", name());
+            it.set_duration(0_turns);
+        } else {
+            if (it.get_duration() > 60_turns &&
+                MonsterGroupManager::IsMonsterInGroup(DERMATIK_HIVE_REJECTION_TARGETS, type->id) &&
+                faction != monfaction_hive_rejected) {
+                faction = monfaction_hive_rejected;
+                add_msg_if_player_sees(*this, m_warning,
+                    "%s 的气味变了，附近的蜂立刻围了上来。", name());
+            }
+            it.mod_duration(1_turns);
         }
     }
 }

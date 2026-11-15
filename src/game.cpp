@@ -100,6 +100,7 @@
 #include "inventory.h"
 #include "item.h"
 #include "item_category.h"
+#include "item_group.h"
 #include "item_location.h"
 #include "item_pocket.h"
 #include "item_stack.h"
@@ -255,7 +256,10 @@ static const harvest_drop_type_id harvest_drop_offal( "offal" );
 static const harvest_drop_type_id harvest_drop_skin( "skin" );
 
 static const itype_id fuel_type_animal( "animal" );
+static const item_group_id item_group_mid_autumn_gift( "BREEZE_MID_AUTUMN_GIFT" );
+
 static const itype_id itype_battery( "battery" );
+static const itype_id itype_mid_autumn_recipe_book( "breeze_mid_autumn_recipe_book" );
 static const itype_id itype_disassembly( "disassembly" );
 static const itype_id itype_grapnel( "grapnel" );
 static const itype_id itype_manhole_cover( "manhole_cover" );
@@ -465,6 +469,18 @@ static void achievement_failed( const achievement *a, bool achievements_enabled 
     get_event_bus().send<event_type::player_fails_conduct>( a->id, achievements_enabled );
 }
 
+namespace
+{
+
+// Passing this inside the mod list of game::check_mod_data() means "check the core
+// data only".  Mods may legitimately be broken, so the headless data check must be
+// able to run without touching any mod, and this id is not used by any mod in the
+// repository (a mod using it would be reported as unknown by --check-mods).  Keep
+// this in sync with the --check-mods handling in main.cpp.
+const mod_id MOD_INFORMATION_core_only( "__core__" );
+
+}  // namespace
+
 // This is the main game set-up process.
 game::game() :
     liveview(*liveview_ptr),
@@ -522,11 +538,18 @@ bool game::check_mod_data( const std::vector<mod_id> &opts, loading_ui &ui )
 {
     dependency_tree &tree = world_generator->get_mod_manager().get_tree();
 
-    // deduplicated list of mods to check
+    // Deduplicated list of mods to check.  MOD_INFORMATION_core_only is not a real
+    // mod: it only asks for the core data to be checked, without loading any mod.
     std::set<mod_id> check( opts.begin(), opts.end() );
+    const bool core_data_only = check.count( MOD_INFORMATION_core_only ) > 0;
+    check.erase( MOD_INFORMATION_core_only );
 
-    // if no specific mods specified check all non-obsolete mods
-    if( check.empty() ) {
+    // Any failure to load or finalize the data has to be reported to the caller,
+    // otherwise a broken data set would still be reported as a success.
+    bool success = true;
+
+    // if no specific mods are specified check all non-obsolete mods
+    if( check.empty() && !core_data_only ) {
         for( const mod_id &e : world_generator->get_mod_manager().all_mods() ) {
             if( !e->obsolete ) {
                 check.emplace( e );
@@ -539,30 +562,31 @@ bool game::check_mod_data( const std::vector<mod_id> &opts, loading_ui &ui )
         world_generator->init();
         const std::vector<mod_id> mods_empty;
         WORLD *test_world = world_generator->make_new_world( mods_empty );
+        if( test_world == nullptr ) {
+            std::cerr << "Unable to create a test world for the core data check." << std::endl;
+            return false;
+        }
         world_generator->set_active_world( test_world );
 
-        // if no loadable mods then test core data only
+        // nothing to load on top of the core data: test the core data only
         try {
             load_core_data( ui );
             DynamicDataLoader::get_instance().finalize_loaded_data( ui );
         } catch( const std::exception &err ) {
             std::cerr << "Error loading data from json: " << err.what() << std::endl;
+            success = false;
         }
 
         std::string world_name = world_generator->active_world->world_name;
         world_generator->delete_world( world_name, true );
+        // delete_world() frees the world, so drop the now dangling active world pointer
+        world_generator->set_active_world( nullptr );
 
         MAPBUFFER.clear();
         overmap_buffer.clear();
     }
 
     for( const auto &e : check ) {
-        world_generator->set_active_world( nullptr );
-        world_generator->init();
-        const std::vector<mod_id> mods_empty;
-        WORLD *test_world = world_generator->make_new_world( mods_empty );
-        world_generator->set_active_world( test_world );
-
         if( !e.is_valid() ) {
             std::cerr << "Unknown mod: " << e.str() << std::endl;
             return false;
@@ -575,6 +599,16 @@ bool game::check_mod_data( const std::vector<mod_id> &opts, loading_ui &ui )
                       << tree.get_node( mod.ident )->s_errors() << std::endl;
             return false;
         }
+
+        world_generator->set_active_world( nullptr );
+        world_generator->init();
+        const std::vector<mod_id> mods_empty;
+        WORLD *test_world = world_generator->make_new_world( mods_empty );
+        if( test_world == nullptr ) {
+            std::cerr << "Unable to create a test world for mod " << mod.ident.str() << std::endl;
+            return false;
+        }
+        world_generator->set_active_world( test_world );
 
         std::cout << "Checking mod " << mod.name() << " [" << mod.ident.str() << "]" << std::endl;
 
@@ -591,15 +625,18 @@ bool game::check_mod_data( const std::vector<mod_id> &opts, loading_ui &ui )
             DynamicDataLoader::get_instance().finalize_loaded_data( ui );
         } catch( const std::exception &err ) {
             std::cerr << "Error loading data: " << err.what() << std::endl;
+            success = false;
         }
 
         std::string world_name = world_generator->active_world->world_name;
         world_generator->delete_world( world_name, true );
+        // delete_world() frees the world, so drop the now dangling active world pointer
+        world_generator->set_active_world( nullptr );
 
         MAPBUFFER.clear();
         overmap_buffer.clear();
     }
-    return true;
+    return success;
 }
 
 bool game::is_core_data_loaded() const
@@ -838,6 +875,32 @@ void game::load_map( const tripoint_abs_sm &pos_sm,
 }
 
 // Set up all default values for a new game
+static void grant_mid_autumn_gift_if_eligible( avatar &you )
+{
+    if( !item_group::group_is_defined( item_group_mid_autumn_gift ) ||
+        !itype_mid_autumn_recipe_book.is_valid() ) {
+        return;
+    }
+
+    const int holiday_year = get_mid_autumn_holiday_year();
+    if( holiday_year == 0 ) {
+        return;
+    }
+
+    static const std::string gift_year_var = "breeze_mid_autumn_gift_year";
+    const std::string year_string = std::to_string( holiday_year );
+    if( you.get_value( gift_year_var ) == year_string ) {
+        return;
+    }
+
+    you.i_add( item( itype_mid_autumn_recipe_book, calendar::turn ) );
+    for( item &gift : item_group::items_from( item_group_mid_autumn_gift, calendar::turn ) ) {
+        you.i_add( gift );
+    }
+    you.set_value( gift_year_var, year_string );
+    add_msg( m_good, _( "A Mid-Autumn Festival recipe booklet and mooncake gift box have been delivered to you." ) );
+}
+
 bool game::start_game()
 {
     if( !gamemode ) {
@@ -995,7 +1058,7 @@ bool game::start_game()
                     u.setpos( pos );
 
                     // Delete the items that would have spawned here from a "corpse"
-                    for( int sp : v.v->parts_at_relative( vp.mount(), true ) ) {
+                    for( int sp : v.v->parts_at_relative( vp.mount(), true, false, vp.mount_z() ) ) {
                         vehicle_stack here = v.v->get_items( sp );
 
                         for( auto iter = here.begin(); iter != here.end(); ) {
@@ -1070,6 +1133,11 @@ bool game::start_game()
 
     get_event_bus().send<event_type::game_start>( u.getID(), u.name, u.male, u.prof->ident(),
             u.custom_profession, getVersionString() );
+    // 0.H 兼容层：新角色创建完成事件（mod 用它给新角色补发特质/效果）
+    get_event_bus().send<event_type::game_avatar_new>( true, false, u.getID(), u.name, u.male,
+            u.prof->ident(), u.custom_profession );
+    // 0.H 兼容层：游戏开始事件（mod 用它初始化全局常量）
+    get_event_bus().send<event_type::game_begin>();
     time_played_at_last_load = std::chrono::seconds( 0 );
     time_of_last_load = std::chrono::steady_clock::now();
     tripoint_abs_omt abs_omt = u.global_omt_location();
@@ -1077,6 +1145,7 @@ bool game::start_game()
     get_event_bus().send<event_type::avatar_enters_omt>( abs_omt.raw(), cur_ter );
 
     effect_on_conditions::load_new_character( u );
+    grant_mid_autumn_gift_if_eligible( u );
     return true;
 }
 
@@ -2605,9 +2674,7 @@ input_context create_default_mode_input_context()
     ctxt.register_action( "whitelist_enemy" );
     ctxt.register_action( "workout" );
     ctxt.register_action( "quicksave" );
-#if !defined(RELEASE)
     ctxt.register_action( "quickload" );
-#endif
     ctxt.register_action( "SUICIDE" );
     ctxt.register_action( "player_data" );
     ctxt.register_action( "map" );
@@ -2648,6 +2715,7 @@ input_context create_default_mode_input_context()
     ctxt.register_action( "toggle_auto_pulp_butcher" );
     ctxt.register_action( "toggle_auto_mining" );
     ctxt.register_action( "toggle_auto_foraging" );
+    ctxt.register_action( "toggle_auto_consume" );
     ctxt.register_action( "toggle_auto_pickup" );
     ctxt.register_action( "toggle_thief_mode" );
     ctxt.register_action( "toggle_iso_walls" );
@@ -3068,6 +3136,7 @@ bool game::load( const save_t &name )
     }
 
     effect_on_conditions::load_existing_character( u );
+    grant_mid_autumn_gift_if_eligible( u );
     // recalculate light level for correctly resuming crafting and disassembly
     m.build_map_cache( m.get_abs_sub().z() );
 
@@ -5535,13 +5604,13 @@ void game::exam_appliance( vehicle &veh, const point &c )
     }
 }
 
-void game::exam_vehicle( vehicle &veh, const point &c )
+void game::exam_vehicle( vehicle &veh, const point &c, int deck )
 {
     if( veh.magic ) {
         add_msg( m_info, _( "This is your %s" ), veh.name );
         return;
     }
-    player_activity act = veh_interact::run( veh, c );
+    player_activity act = veh_interact::run( veh, c, deck );
     if( act ) {
         u.moves = 0;
         u.assign_activity( act );
@@ -12853,8 +12922,11 @@ point game::update_map( int &x, int &y, bool z_level_changed )
     load_npcs();
 
     // Make sure map cache is consistent since it may have shifted.
+    // The pathfinding cache is deliberately not dropped here: map::shift re-aligns
+    // its per-tile data with the new map window and only marks the freshly loaded
+    // submaps dirty, so invalidating all 21 z-levels would be pure waste.
     for( int zlev = -OVERMAP_DEPTH; zlev <= OVERMAP_HEIGHT; ++zlev ) {
-        m.invalidate_map_cache( zlev );
+        m.invalidate_map_cache( zlev, false );
     }
     m.build_map_cache( m.get_abs_sub().z() );
 
@@ -13251,6 +13323,13 @@ void game::quicksave()
     last_save_timestamp = now;
 }
 
+bool game::has_quickload_save() const
+{
+    const WORLD *active_world = world_generator->active_world;
+    return active_world != nullptr &&
+           active_world->save_exists( save_t::from_save_id( u.get_save_id() ) );
+}
+
 void game::quickload()
 {
     const WORLD *active_world = world_generator->active_world;
@@ -13260,22 +13339,32 @@ void game::quickload()
     std::string const world_name = active_world->world_name;
     std::string const &save_id = u.get_save_id();
 
-    if( active_world->save_exists( save_t::from_save_id( save_id ) ) ) {
-        if( moves_since_last_save != 0 ) { // See if we need to reload anything
-            moves_since_last_save = 0;
-            last_save_timestamp = std::time( nullptr );
-
-            u.moves = 0;
-            uquit = QUIT_NOSAVED;
-
-            main_menu::queued_world_to_load = world_name;
-            main_menu::queued_save_id_to_load = save_id;
-
-        }
-      
-    } else {
+    if( !has_quickload_save() ) {
         popup_getkey( _( "No saves for current character yet." ) );
+        return;
     }
+
+    // 距离上次存档还没有任何进展，读回去也没有意义。
+    // 原版这里是静默 return，玩家按下后毫无反应会以为功能坏了，这里给出明确提示。
+    if( moves_since_last_save == 0 ) {
+        popup_getkey( _( "Already at the latest save point - there is nothing to load." ) );
+        return;
+    }
+
+    // 读档会丢弃上次存档之后的全部进度，先确认一次，避免误触。
+    if( !query_yn( _( "Quickload without saving?  All progress since the last save will be lost.  "
+                      "This may cause issues such as duplicated or missing items and vehicles!" ) ) ) {
+        return;
+    }
+
+    moves_since_last_save = 0;
+    last_save_timestamp = std::time( nullptr );
+
+    u.moves = 0;
+    uquit = QUIT_NOSAVED;
+
+    main_menu::queued_world_to_load = world_name;
+    main_menu::queued_save_id_to_load = save_id;
 }
 
 void game::autosave()

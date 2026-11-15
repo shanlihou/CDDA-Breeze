@@ -920,6 +920,8 @@ class item : public visitable
         ret_val<void> put_in( const item &payload, item_pocket::pocket_type pk_type,
                               bool unseal_pockets = false );
         void force_insert_item( const item &it, item_pocket::pocket_type pk_type );
+        /** force_insert_item 的前置检查，详见 item_contents::can_force_insert。 */
+        bool can_force_insert( const item &it, item_pocket::pocket_type pk_type ) const;
 
         /**
          * Returns this item into its default container. If it does not have a default container,
@@ -2544,6 +2546,8 @@ class item : public visitable
          * The skill used to operate the gun. Can be "null" if this is not a gun.
          */
         skill_id gun_skill() const;
+        /** 是否为弓或弩：使用射箭技能，或使用箭矢/弩箭弹药 */
+        bool is_bow_or_crossbow() const;
 
         /** Get the type of a ranged weapon (e.g. "rifle", "crossbow"), or empty string if non-gun */
         gun_type_type gun_type() const;

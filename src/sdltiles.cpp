@@ -11,12 +11,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <stack>
 #include <stdexcept>
@@ -415,6 +417,10 @@ static void WinCreate()
     } else if( get_option<std::string>( "FULLSCREEN" ) == "maximized" ) {
         window_flags |= SDL_WINDOW_MAXIMIZED;
     }
+
+    if( get_option<bool>( "WINDOW_BORDERLESS" ) ) {
+        window_flags |= SDL_WINDOW_BORDERLESS;
+    }
 #endif
 #if defined(__ANDROID__)
     // Without this, the game only displays in the top-left 1/4 of the window.
@@ -455,6 +461,10 @@ static void WinCreate()
                                       window_flags
                                     ) );
     throwErrorIf( !::window, "SDL_CreateWindow failed" );
+
+#if !defined(__ANDROID__)
+    apply_window_chrome();
+#endif
 
 #if defined(_WIN32)
     // The font metrics are already native-DPI sized.  Keep the physical window
@@ -645,8 +655,10 @@ static bool quick_shortcuts_enabled = true;
 static int preview_terminal_width = -1;
 static int preview_terminal_height = -1;
 static uint32_t preview_terminal_change_time = 0;
-input_event cache_extra_button_input;
-bool is_extra_button_click = false;
+// Java 层的自定义按键现在支持长按连发，一帧内可能到达多次点击；
+// 用队列缓存，避免旧的单个槽位被后一次点击覆盖而丢按键。
+std::deque<input_event> extra_button_input_queue;
+std::mutex extra_button_input_mutex;
 extern "C" {
 
     static bool visible_display_frame_dirty = false;
@@ -672,8 +684,13 @@ JNIEXPORT void JNICALL Java_org_libsdl_app_SDLActivity_nativeButtonClick(
     const char *c_str = env->GetStringUTFChars( text, 0 );
     const std::string text_s(c_str);
     const uint32_t ch = UTF8_getch( text_s );
-    cache_extra_button_input = input_event( ch, input_event_t::keyboard_char );
-    is_extra_button_click = true;
+    {
+        std::lock_guard<std::mutex> lock( extra_button_input_mutex );
+        // 上限防止 UI 线程异常连发时无限堆积
+        if( extra_button_input_queue.size() < 32 ) {
+            extra_button_input_queue.emplace_back( ch, input_event_t::keyboard_char );
+        }
+    }
     env->ReleaseStringUTFChars(text,c_str);
 }
 
@@ -838,9 +855,10 @@ void refresh_display()
                        TERMINAL_HEIGHT * fontheight );
     RenderCopy( renderer, display_buffer, NULL, &dstrect );
 #else
-    
-    
-    RenderCopy( renderer, display_buffer, nullptr, nullptr );
+    const int grid_w = std::min( TERMINAL_WIDTH * fontwidth, WindowWidth / scaling_factor );
+    const int grid_h = std::min( TERMINAL_HEIGHT * fontheight, WindowHeight / scaling_factor );
+    SDL_Rect grid_rect = { 0, 0, grid_w, grid_h };
+    RenderCopy( renderer, display_buffer, &grid_rect, &grid_rect );
     
     
 
@@ -2419,7 +2437,35 @@ void toggle_fullscreen_window()
     SDL_GetWindowSize( window.get(), &nw, &nh );
     handle_resize( nw, nh );
     fullscreen = !fullscreen;
+    // Re-apply borderless / opacity after leaving fullscreen.
+    apply_window_chrome();
 }
+
+void apply_window_chrome()
+{
+#if !defined(__ANDROID__)
+    if( !::window ) {
+        return;
+    }
+    const Uint32 flags = SDL_GetWindowFlags( ::window.get() );
+    if( flags & ( SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP ) ) {
+        // Border and opacity have no meaning in fullscreen.
+        return;
+    }
+    SDL_SetWindowBordered( ::window.get(),
+                           get_option<bool>( "WINDOW_BORDERLESS" ) ? SDL_FALSE : SDL_TRUE );
+    int opacity = get_option<int>( "WINDOW_OPACITY" );
+    opacity = std::max( 10, std::min( 100, opacity ) );
+    SDL_SetWindowOpacity( ::window.get(), opacity / 100.0f );
+#endif
+}
+
+#if !defined(__ANDROID__)
+// State for dragging a borderless window with Alt + left mouse button.
+static bool borderless_dragging = false;
+static point borderless_drag_mouse_start = point_zero;
+static point borderless_drag_window_start = point_zero;
+#endif
 
 #if defined(__ANDROID__)
 static float finger_down_x = -1.0f; // in pixels
@@ -2442,6 +2488,13 @@ static uint32_t ac_back_down_time = 0;
 static bool is_two_finger_touch = false;
 // did this touch start on a quick shortcut?
 static bool is_quick_shortcut_touch = false;
+// 长按快捷按键栏时按住的那个按键。快捷按键列表会在绘制时重建/重排，
+// 所以这里必须保存副本而不能保存指针。
+static input_event quick_shortcut_held_event;
+// 本次长按是否已经产生过连发（抬手时用来避免再补发一次按键）
+static bool quick_shortcut_repeat_started = false;
+// 长按连发间隔（毫秒）。起始延迟沿用 ANDROID_INITIAL_DELAY。
+static const uint32_t quick_shortcut_repeat_interval = 80;
 static bool quick_shortcuts_toggle_handled = false;
 // the current finger repeat delay - will be somewhere between the min/max values depending on user input
 uint32_t finger_repeat_delay = 500;
@@ -3419,33 +3472,13 @@ static void CheckMessages()
             }
         }
 
-        // Handle repeating inputs from touch + holds
-        if( !is_quick_shortcut_touch && !is_two_finger_touch && finger_down_time > 0 &&
-            ticks - finger_down_time > static_cast<uint32_t>
-            (android_initial_delay) ) {
-            if( ticks - finger_repeat_time > finger_repeat_delay ) {
-                handle_finger_input( ticks );
-                finger_repeat_time = ticks;
-                // Prevent repeating inputs on the next call to this function if there is a fingerup event
-                while( SDL_PollEvent( &ev ) ) {
-                    if( ev.type == SDL_FINGERUP ) {
-                        second_finger_down_x = second_finger_curr_x = finger_down_x = finger_curr_x = -1.0f;
-                        second_finger_down_y = second_finger_curr_y = finger_down_y = finger_curr_y = -1.0f;
-                        is_two_finger_touch = false;
-                        finger_down_time = 0;
-                        finger_repeat_time = 0;
-                        // let the next call decide if needupdate should be true
-                        break;
-                    }
-                }
+        {
+            std::lock_guard<std::mutex> lock( extra_button_input_mutex );
+            if( !extra_button_input_queue.empty() ) {
+                last_input = extra_button_input_queue.front();
+                extra_button_input_queue.pop_front();
                 return;
             }
-        }
-
-        if(is_extra_button_click) {
-            last_input = cache_extra_button_input;
-            is_extra_button_click = false;
-            return;
         }
 
         // If we received a first tap and not another one within a certain period, this was a single tap, so trigger the input event
@@ -3729,6 +3762,16 @@ static void CheckMessages()
                 gamepad::handle_scheduler_event( ev );
                 break;
             case SDL_MOUSEMOTION:
+#if !defined(__ANDROID__)
+                if( borderless_dragging ) {
+                    point mp;
+                    SDL_GetGlobalMouseState( &mp.x, &mp.y );
+                    SDL_SetWindowPosition( ::window.get(),
+                                           borderless_drag_window_start.x + mp.x - borderless_drag_mouse_start.x,
+                                           borderless_drag_window_start.y + mp.y - borderless_drag_mouse_start.y );
+                    break;
+                }
+#endif
                 if( get_option<std::string>( "HIDE_CURSOR" ) == "show" ||
                     get_option<std::string>( "HIDE_CURSOR" ) == "hidekb" ) {
                     if( !SDL_ShowCursor( -1 ) ) {
@@ -3743,6 +3786,22 @@ static void CheckMessages()
             case SDL_MOUSEBUTTONDOWN:
                 switch( ev.button.button ) {
                     case SDL_BUTTON_LEFT:
+#if !defined(__ANDROID__)
+                        // Alt + left click starts dragging a borderless window.
+                        if( ::window &&
+                            ( SDL_GetWindowFlags( ::window.get() ) & SDL_WINDOW_BORDERLESS ) &&
+                            !( SDL_GetWindowFlags( ::window.get() ) &
+                               ( SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP ) ) &&
+                            ( SDL_GetModState() & KMOD_ALT ) ) {
+                            borderless_dragging = true;
+                            SDL_GetGlobalMouseState( &borderless_drag_mouse_start.x,
+                                                     &borderless_drag_mouse_start.y );
+                            SDL_GetWindowPosition( ::window.get(),
+                                                   &borderless_drag_window_start.x,
+                                                   &borderless_drag_window_start.y );
+                            break;
+                        }
+#endif
                         last_input = input_event( MouseInput::LeftButtonPressed, input_event_t::mouse );
                         break;
                     case SDL_BUTTON_RIGHT:
@@ -3754,6 +3813,12 @@ static void CheckMessages()
             case SDL_MOUSEBUTTONUP:
                 switch( ev.button.button ) {
                     case SDL_BUTTON_LEFT:
+#if !defined(__ANDROID__)
+                        if( borderless_dragging ) {
+                            borderless_dragging = false;
+                            break;
+                        }
+#endif
                         last_input = input_event( MouseInput::LeftButtonReleased, input_event_t::mouse );
                         break;
                     case SDL_BUTTON_RIGHT:
@@ -3805,7 +3870,12 @@ static void CheckMessages()
                     finger_down_y = finger_curr_y = ev.tfinger.y * WindowHeight;
                     finger_down_time = ticks;
                     finger_repeat_time = 0;
-                    is_quick_shortcut_touch = get_quick_shortcut_under_finger() != NULL;
+                    input_event *qs_down = get_quick_shortcut_under_finger();
+                    is_quick_shortcut_touch = qs_down != NULL;
+                    quick_shortcut_repeat_started = false;
+                    if( qs_down ) {
+                        quick_shortcut_held_event = *qs_down;
+                    }
                     if( !is_quick_shortcut_touch ) {
                         update_finger_repeat_delay();
                     }
@@ -3825,7 +3895,10 @@ static void CheckMessages()
                     if( is_quick_shortcut_touch ) {
                         input_event *quick_shortcut = get_quick_shortcut_under_finger();
                         if( quick_shortcut ) {
-                            last_input = *quick_shortcut;
+                            // 长按期间已经连发过，抬手时不要再补发一次，否则会多按一下
+                            if( !quick_shortcut_repeat_started ) {
+                                last_input = *quick_shortcut;
+                            }
                             if(android_shortcut_move_front) {
                                 quick_shortcuts_t &qsl = quick_shortcuts_map[get_quick_shortcut_name(
                                                              touch_input_context.get_category() )];
@@ -3918,6 +3991,7 @@ static void CheckMessages()
                     is_two_finger_touch = false;
                     finger_down_time = 0;
                     finger_repeat_time = 0;
+                    quick_shortcut_repeat_started = false;
                     needupdate = true; // ensure virtual joystick and quick shortcuts are updated properly
                     refresh_display(); // as above, but actually redraw it now as well
                 } else if( ev.tfinger.fingerId == 1 ) {
@@ -3940,6 +4014,36 @@ static void CheckMessages()
             break;
         }
     }
+
+#if defined(__ANDROID__)
+    // 长按快捷按键栏上的某个按键：超过初始延迟后按固定间隔重复发送该按键，
+    // 等价于连续点按同一个键。放在事件轮询之后，用的是本帧最新的手指位置。
+    // 界面切换后按键列表会变，若手指下方已不是原来那个键就停止连发。
+    if( is_quick_shortcut_touch && !is_two_finger_touch && quick_shortcuts_enabled &&
+        !g_keyboard_visible && finger_down_time > 0 &&
+        ticks - finger_down_time > static_cast<uint32_t>( android_initial_delay ) &&
+        ticks - finger_repeat_time > quick_shortcut_repeat_interval &&
+        last_input.type == input_event_t::error ) {
+        input_event *qsc = get_quick_shortcut_under_finger();
+        if( qsc && qsc->type == quick_shortcut_held_event.type &&
+            qsc->get_first_input() == quick_shortcut_held_event.get_first_input() ) {
+            last_input = quick_shortcut_held_event;
+            quick_shortcut_repeat_started = true;
+            finger_repeat_time = ticks;
+        }
+    }
+
+    // 摇杆按住产生的重复输入必须放在事件轮询之后：这样用的是本帧最新的
+    // finger_curr，也不会吞掉队列里积压的 FINGERMOTION。
+    if( !is_quick_shortcut_touch && !is_two_finger_touch && finger_down_time > 0 &&
+        ticks - finger_down_time > static_cast<uint32_t>( android_initial_delay ) &&
+        ticks - finger_repeat_time > finger_repeat_delay &&
+        last_input.type == input_event_t::error ) {
+        handle_finger_input( ticks );
+        finger_repeat_time = ticks;
+    }
+#endif
+
     bool resized = false;
     if( resize_dims.has_value() ) {
         restore_on_out_of_scope<input_event> prev_last_input( last_input );

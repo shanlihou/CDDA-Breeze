@@ -324,6 +324,8 @@ enum action_id : int {
     ACTION_TOGGLE_AUTO_MINING,
     /** Turn auto foraging on/off */
     ACTION_TOGGLE_AUTO_FORAGING,
+    /** Turn auto eating/drinking during long activities on/off */
+    ACTION_TOGGLE_AUTO_CONSUME,
     /** Turn auto pickup on/off */
     ACTION_TOGGLE_AUTO_PICKUP,
     ACTION_TOGGLE_SHOW_CREATURE_VIEW_LINE,
@@ -349,7 +351,9 @@ enum action_id : int {
     /** Not an action, serves as count of enumerated actions */
     // 标记 添加actionCreateWorldBackup
     actionCreateWorldBackup,
+    ACTION_WebDAV云存档,
     ACTION_数据检索,
+    ACTION_存档搜索,
     ACTION_管理扩展按键,
     ACTION_网络功能,
     ACTION_命令视野中的我方丧尸全部等待,

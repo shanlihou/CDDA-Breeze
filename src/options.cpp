@@ -36,6 +36,7 @@
 #include "system_locale.h"
 #include "translations.h"
 #include "try_parse_integer.h"
+#include "webdav_backup.h"
 #include "ui_manager.h"
 #include "worldfactory.h"
 
@@ -216,7 +217,8 @@ options_manager::options_manager() :
     world_default_page_( "world_default", to_translation( "World Defaults" ) ),
     debug_page_( "debug", to_translation( "Debug" ) ),
     android_page_( "android", to_translation( "Android" ) ),
-    ai_page_("ai",to_translation("AI"))
+    ai_page_("ai",to_translation("AI")),
+    webdav_page_("webdav",to_translation("WebDAV云存档"))
 {
     pages_.emplace_back( general_page_ );
     pages_.emplace_back( interface_page_ );
@@ -231,6 +233,7 @@ options_manager::options_manager() :
     pages_.emplace_back( android_page_ );
 #endif
     pages_.emplace_back(ai_page_);
+    pages_.emplace_back(webdav_page_);
     enable_json( "DEFAULT_REGION" );
     // to allow class based init_data functions to add values to a 'string' type option, add:
     //   enable_json("OPTION_KEY_THAT_GETS_STRING_ENTRIES_ADDED_VIA_JSON");
@@ -1460,6 +1463,7 @@ void options_manager::init()
     add_options_debug();
     add_options_android();
     add_options_ai();
+    add_options_webdav();
 
     // MOD_CAMP_API_V3，记录本体设置架构。之后动态加入的模组设置不会进入这个集合，
     // 因而不会成为新世界的全局默认值，也不会写进主界面的 options.json。
@@ -1554,7 +1558,7 @@ void options_manager::add_options_general()
 
     add( "AUTO_FEATURES", "general", to_translation( "Additional auto features" ),
          to_translation( "If true, enables configured auto features below.  Disabled as long as any enemy monster is seen." ),
-         false
+         true
        );
 
     add( "AUTO_PULP_BUTCHER", "general", to_translation( "Auto pulp or butcher" ),
@@ -1586,6 +1590,13 @@ void options_manager::add_options_general()
        );
 
     get_option( "AUTO_FORAGING" ).setPrerequisite( "AUTO_FEATURES" );
+
+    add( "AUTO_CONSUME", "general", to_translation( "自动进食饮用" ),
+         to_translation( "开启后，进行长时间活动（制作、阅读、等待等）期间饿了或渴了时，会自动食用/饮用身上或身边的饮食；口渴时还会通过交互范围内的水龙头部件直接饮用载具水罐中的净水。" ),
+         false
+       );
+
+    get_option( "AUTO_CONSUME" ).setPrerequisite( "AUTO_FEATURES" );
 
     add_empty_line();
 
@@ -2265,7 +2276,7 @@ void options_manager::add_options_graphics()
 
     add( "FONT_BLENDING", "graphics", to_translation( "Font blending" ),
          to_translation( "If true, fonts will look better." ),
-         false, COPT_CURSES_HIDE
+         true, COPT_CURSES_HIDE
        );
 
     add( "FONT_WIDTH", "graphics", to_translation( "Font width" ),
@@ -2554,6 +2565,16 @@ void options_manager::add_options_graphics()
     "windowedbl", COPT_CURSES_HIDE
 #endif
        );
+
+    add( "WINDOW_BORDERLESS", "graphics", to_translation( "Borderless window" ),
+         to_translation( "If true, removes the title bar and window frame in windowed mode.  While holding Alt you can drag the window with the left mouse button.  Applies immediately." ),
+         false
+       );
+
+    add( "WINDOW_OPACITY", "graphics", to_translation( "Window opacity (%)" ),
+         to_translation( "Overall window transparency in windowed mode.  100 means fully opaque.  Applies immediately.  Has no effect in fullscreen." ),
+         10, 100, 100
+       );
 #endif
 
 #if !defined(__ANDROID__)
@@ -2769,7 +2790,7 @@ void options_manager::add_options_world_default()
     add_empty_line();
 
     add( "WANDER_SPAWNS", "world_default", to_translation( "Wandering hordes" ),
-         to_translation( "If true, emulates zombie hordes.  Zombies can group together into hordes, which can wander around cities and will sometimes move towards noise.  Note: the current implementation does not properly respect obstacles, so hordes can appear to walk through walls under some circumstances.  Must reset world directory after changing for it to take effect." ),
+         to_translation( "开启后，城市在生成时会预先放置尸潮。关闭后不再预先放置尸潮，已生成的尸潮也不再移动或吸纳。预先放置尸潮是在城市原有丧尸之外额外增加的一层，开启后城市丧尸总量会明显上升。此选项随时可以修改，改动只影响尚未生成的大地图，无需重置世界。" ),
          false
        );
 
@@ -3203,6 +3224,99 @@ void options_manager::add_options_ai() {
         to_translation("当此选项的值为 是 时，在与NPC对话时，AI会根据NPC的数据来生成立绘。当检测到填充后的提示词发生变化时，会以修改原图的方式更新立绘。"),
         false
     );
+}
+
+void options_manager::add_options_webdav()
+{
+    const auto add_empty_line = [&]() {
+        webdav_page_.items_.emplace_back();
+    };
+
+    // 这一行不是真正的设置项，回车时会被 show() 拦下来打开「配置列表」
+    add( "WEBDAV_PROFILES", "webdav", to_translation( "配置列表" ),
+         to_translation( "回车打开 WebDAV 配置列表：新增 / 编辑 / 切换 / 删除服务器。\n"
+                         "可以同时保存多套服务器（最多 8 套），任何时候只有一套「当前使用」生效，\n"
+                         "备份、恢复、删除云端备份都作用在它上面。" ),
+         std::vector<id_and_option>{ { "open", to_translation( "（回车打开）" ) } }, "open" );
+
+    add_empty_line();
+
+    add( "WEBDAV_NAME", "webdav", to_translation( "配置名称" ),
+         to_translation( "只是给自己看的标签，例如「坚果云」「家里 NAS」。留空则显示服务器地址。" ),
+         "", 40
+       );
+    add( "WEBDAV_HOST", "webdav", to_translation( "服务器地址" ),
+         to_translation( "WebDAV 服务器的域名或 IP，不要带 http:// 或 https://，端口用冒号跟在后面。\n"
+                         "例：dav.jianguoyun.com（坚果云）  或  192.168.1.10:5244（自建 alist）\n\n"
+                         "下面这几项对应的就是「当前使用」的那一套配置，改完即生效；\n"
+                         "想换服务器或再存一套，请用上面的「配置列表」。" ),
+         "", 100
+       );
+    add( "WEBDAV_PATH", "webdav", to_translation( "备份目录" ),
+         to_translation( "服务器上存放备份的目录，用 / 分级，程序会自动逐级创建。留空表示放在根目录。\n"
+                         "例：dav/CDDA_Breeze" ),
+         "", 100
+       );
+    add( "WEBDAV_USE_HTTPS", "webdav", to_translation( "使用 HTTPS" ),
+         to_translation( "当此选项的值为 是 时，用 https:// 连接服务器；为 否 时用 http://（明文传输，仅建议局域网自建服务使用）。" ),
+         true
+       );
+
+    add_empty_line();
+
+    add( "WEBDAV_USER", "webdav", to_translation( "用户名" ),
+         to_translation( "登录 WebDAV 的账号。留空表示不发送认证信息。" ),
+         "", 100
+       );
+    add( "WEBDAV_PASSWORD", "webdav", to_translation( "密码" ),
+         to_translation( "登录 WebDAV 的密码。坚果云等服务需要填“应用密码”而不是登录密码。\n"
+                         "注意：该密码以明文形式保存在 config/options.json 中。" ),
+         "", 100
+       );
+    add( "WEBDAV_AUTH_DIGEST", "webdav", to_translation( "使用 Digest 认证" ),
+         to_translation( "当此选项的值为 是 时，用 Digest 方式认证；为 否 时用 Basic。\n"
+                         "不确定就先用 否，如果提示认证失败（HTTP 401）再改成 是。" ),
+         false
+       );
+
+    // ------------------------------------------------------------------
+    // 第 2 .. 8 套配置：设置页里隐藏，只能通过「配置列表」读写。
+    // 槽位 0（= 当前使用的那套）用的就是上面那些看得见的项。
+    //
+    // 下面这行空行是必要的：Page::removeRepeatedEmptyLines() 把隐藏项当空行，
+    // 连续的空/隐藏只留第一个 —— 先垫一个空行，后面整块隐藏项就会被全部吃掉，
+    // 不会有一条漏在设置页上（隐藏项本身仍会写进 options.json）。
+    // ------------------------------------------------------------------
+    add_empty_line();
+    const auto slot_id = []( int slot, const char *field ) {
+        return string_format( "WEBDAV_%d_%s", slot, field );
+    };
+    for( int i = 1; i < webdav::MAX_PROFILES; i++ ) {
+        add( slot_id( i, "NAME" ), "webdav", to_translation( "配置名称" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             "", 40, COPT_ALWAYS_HIDE );
+        add( slot_id( i, "HOST" ), "webdav", to_translation( "服务器地址" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             "", 100, COPT_ALWAYS_HIDE );
+        add( slot_id( i, "PATH" ), "webdav", to_translation( "备份目录" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             "", 100, COPT_ALWAYS_HIDE );
+        add( slot_id( i, "USE_HTTPS" ), "webdav", to_translation( "使用 HTTPS" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             true, COPT_ALWAYS_HIDE );
+        add( slot_id( i, "USER" ), "webdav", to_translation( "用户名" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             "", 100, COPT_ALWAYS_HIDE );
+        add( slot_id( i, "PASSWORD" ), "webdav", to_translation( "密码" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             "", 100, COPT_ALWAYS_HIDE );
+        add( slot_id( i, "AUTH_DIGEST" ), "webdav", to_translation( "使用 Digest 认证" ),
+             to_translation( "内部使用，请在「配置列表」里修改。" ),
+             false, COPT_ALWAYS_HIDE );
+    }
+    add( webdav::opt::COUNT, "webdav", to_translation( "配置数量" ),
+         to_translation( "内部使用：一共保存了几套 WebDAV 配置。" ),
+         1, webdav::MAX_PROFILES, 1, COPT_ALWAYS_HIDE );
 }
 
 // Helper method to isolate #ifdeffed tiles code.
@@ -3717,6 +3831,21 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
             }
             sfx::play_variant_sound( "menu_move", "default", 100 );
         } else if( action == "CONFIRM" ) {
+            if( opt_name == webdav::opt::LIST ) {
+                // 这一行不是真的设置，回车只是把「WebDAV 配置列表」弹出来
+                bool touched = false;
+                {
+                    ui_adaptor dummy( ui_adaptor::disable_uis_below {} );
+                    touched = webdav::show_profile_list();
+                }
+                if( touched ) {
+                    // 配置界面里已经整份写盘了；同步基准值，免得下面那次
+                    // “保存更改？”被点了“否”时把刚存的配置在内存里回滚掉
+                    OPTIONS_OLD = OPTIONS;
+                }
+                recalc_startpos = true;
+                continue;
+            }
             if( current_opt.getType() == "bool" || current_opt.getType() == "string_select" ||
                 current_opt.getType() == "string_input" || current_opt.getType() == "int_map" ) {
                 current_opt.setNext();
@@ -3816,6 +3945,10 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
                 world_generator->active_world->save();
             }
             g->on_options_changed();
+#if !defined(__ANDROID__) && (defined(TILES) || defined(_WIN32))
+            // Live-apply window chrome (borderless / opacity) without restart.
+            apply_window_chrome();
+#endif
         } else {
             lang_changed = false;
             terminal_size_changed = false;
@@ -3869,6 +4002,17 @@ void options_manager::serialize( JsonOut &json ) const
 {
     json.start_array();
 
+    std::unordered_set<std::string> written;
+
+    const auto write_one = [&json]( const options_manager::cOpt & opt ) {
+        json.start_object();
+        json.member( "info", opt.getTooltip() );
+        json.member( "default", opt.getDefaultText( false ) );
+        json.member( "name", opt.getName() );
+        json.member( "value", opt.getValue( true ) );
+        json.end_object();
+    };
+
     for( const Page &p : pages_ ) {
         for( const std::optional<std::string> &opt_name : p.items_ ) {
             if( !opt_name ) {
@@ -3882,16 +4026,26 @@ void options_manager::serialize( JsonOut &json ) const
                     continue;
                 }
 
-                json.start_object();
-
-                json.member( "info", opt.getTooltip() );
-                json.member( "default", opt.getDefaultText( false ) );
-                json.member( "name", opt.getName() );
-                json.member( "value", opt.getValue( true ) );
-
-                json.end_object();
+                written.insert( *opt_name );
+                write_one( opt );
             }
         }
+    }
+
+    // 不进设置页的隐藏项也要存下来：例如 WebDAV 的第 2..8 套服务器配置，
+    // 它们没有出现在任何 Page 里，不写就只活在内存中，重启即丢。
+    for( const auto &elem : options ) {
+        if( !elem.second.is_hidden() ) {
+            continue;
+        }
+        if( elem.second.getPage() == "world_default" && !is_native_world_option( elem.first ) ) {
+            continue;
+        }
+        // 已经作为页内项写过的不重复写
+        if( written.count( elem.first ) != 0 ) {
+            continue;
+        }
+        write_one( elem.second );
     }
 
     json.end_array();

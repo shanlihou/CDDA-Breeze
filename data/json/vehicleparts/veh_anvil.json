@@ -1,0 +1,79 @@
+[
+  {
+    "type": "GENERIC",
+    "id": "veh_anvil",
+    "copy-from": "vehicle_rig",
+    "name": { "str": "车载铁砧" },
+    "description": "一块厚实的钢制铁砧，底面焊上了带螺栓孔的底座和几道加强筋，可以直接固定到车架上。行车时它只是约六十二公斤的压舱物，停车时它就是一整座锻铁台。",
+    "looks_like": "anvil",
+    "weight": "62 kg",
+    "volume": "10 L",
+    "price": 120000,
+    "price_postapoc": 3000,
+    "material": [ "steel" ],
+    "symbol": "&",
+    "color": "dark_gray"
+  },
+  {
+    "type": "recipe",
+    "//": "改装配方：把现成的铁砧焊上车，不是重新铸一个砧。所以不需要 ANVIL 质量（避免循环依赖），也不需要坩埚/锻炉（不涉及熔炼），门槛落在焊接电量与机械等级上。",
+    "activity_level": "MODERATE_EXERCISE",
+    "result": "veh_anvil",
+    "category": "CC_OTHER",
+    "subcategory": "CSC_OTHER_PARTS",
+    "skill_used": "mechanics",
+    "skills_required": [ [ "fabrication", 3 ] ],
+    "difficulty": 3,
+    "time": "45 m",
+    "reversible": true,
+    "decomp_learn": 3,
+    "book_learn": [ [ "textbook_mechanics", 4 ], [ "manual_mechanics", 4 ], [ "welding_book", 3 ], [ "textbook_fabrication", 5 ] ],
+    "using": [ [ "welding_standard", 12 ] ],
+    "proficiencies": [ { "proficiency": "prof_metalworking" }, { "proficiency": "prof_welding_basic" } ],
+    "qualities": [
+      { "id": "HAMMER", "level": 2 },
+      { "id": "SAW_M", "level": 1 },
+      { "id": "WRENCH", "level": 1 }
+    ],
+    "components": [
+      [ [ "anvil", 1 ] ],
+      [ [ "frame", 1 ] ],
+      [ [ "sheet_metal", 2 ] ],
+      [ [ "steel_chunk", 4 ], [ "steel_lump", 1 ] ],
+      [ [ "nuts_bolts", 8 ], [ "nail", 20 ] ]
+    ]
+  },
+  {
+    "type": "vehicle_part",
+    "id": "veh_anvil",
+    "name": { "str": "车载铁砧" },
+    "item": "veh_anvil",
+    "looks_like": "anvil",
+    "description": "一块用螺栓和焊缝固定在车架上的铁砧。靠近它合成时可以直接把它当作铁砧使用，不必再从行李里翻出铁砧。",
+    "categories": [ "utility" ],
+    "location": "center",
+    "symbol": "&",
+    "broken_symbol": "x",
+    "color": "dark_gray",
+    "broken_color": "dark_gray",
+    "durability": 300,
+    "damage_modifier": 10,
+    "damage_reduction": { "all": 35 },
+    "size": "20 L",
+    "flags": [ "OBSTACLE", "CARGO", "FLAT_SURF" ],
+    "pseudo_tools": [ { "id": "anvil" } ],
+    "requirements": {
+      "install": { "skills": [ [ "mechanics", 3 ] ], "time": "60 m", "using": [ [ "vehicle_wrench_2", 1 ] ] },
+      "removal": { "skills": [ [ "mechanics", 2 ] ], "time": "30 m", "using": [ [ "vehicle_wrench_2", 1 ] ] },
+      "repair": { "skills": [ [ "mechanics", 4 ] ], "time": "60 m", "using": [ [ "repair_welding_standard", 2 ] ] }
+    },
+    "//": "撞毁或拆解有概率掉回成品铁砧，避免 54 公斤钢一次性蒸发；其余按钢件掉落。",
+    "breaks_into": [
+      { "item": "anvil", "prob": 50 },
+      { "item": "steel_lump", "count": [ 2, 4 ] },
+      { "item": "steel_chunk", "count": [ 3, 6 ] },
+      { "item": "sheet_metal_small", "count": [ 4, 8 ] },
+      { "item": "scrap", "count": [ 6, 10 ] }
+    ]
+  }
+]

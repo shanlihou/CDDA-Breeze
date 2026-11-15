@@ -36,6 +36,7 @@
 #include "creature_throw.h"
 #include "cursesdef.h"
 #include "cursesport.h"
+#include "d20_roll.h"
 #include "damage.h"
 #include "debug.h"
 #include "debug_menu.h"
@@ -101,6 +102,7 @@
 #include "vpart_range.h"
 #include "weather.h"
 #include "weather_type.h"
+#include "webdav_backup.h"
 #include "worldfactory.h"
 #include "monstergenerator.h"
 #include "item_factory.h"
@@ -932,12 +934,6 @@ static void close()
 namespace
 {
 
-enum class d20_roll_state {
-    normal,
-    advantage,
-    disadvantage
-};
-
 Creature *find_player_grabbed_creature( avatar &you )
 {
     if( !you.has_effect( effect_grabbing ) ) {
@@ -982,38 +978,6 @@ void release_player_creature_grab( avatar &you, Creature *target )
         target->remove_effect( effect_grabbed );
     }
     you.remove_effect( effect_grabbing );
-}
-
-d20_roll_state get_d20_roll_state( const avatar &you, const Creature &target )
-{
-    const bool target_disadvantaged =
-        target.has_effect( effect_downed ) ||
-        target.has_effect( effect_stunned ) ||
-        target.has_effect( effect_blind ) ||
-        target.has_effect( effect_no_sight );
-    const bool player_disadvantaged =
-        you.has_effect( effect_stunned ) ||
-        you.has_effect( effect_blind ) ||
-        you.has_effect( effect_no_sight ) ||
-        you.get_perceived_pain() >= 40;
-
-    if( target_disadvantaged == player_disadvantaged ) {
-        return d20_roll_state::normal;
-    }
-    return target_disadvantaged ? d20_roll_state::advantage :
-           d20_roll_state::disadvantage;
-}
-
-int roll_contact_d20( const d20_roll_state state )
-{
-    const int first = rng( 1, 20 );
-    if( state == d20_roll_state::normal ) {
-        return first;
-    }
-
-    const int second = rng( 1, 20 );
-    return state == d20_roll_state::advantage ?
-           std::max( first, second ) : std::min( first, second );
 }
 
 int d20_dex_modifier( const int dex )
@@ -1062,7 +1026,9 @@ contact_roll_result contact_d20_result( const avatar &you, const Creature &targe
                                        const int flat_bonus,
                                        const bool show_state_message )
 {
-    const d20_roll_state state = get_d20_roll_state( you, target );
+    // 未被目标发现时同样占据优势（与射击、弱点判定同源）
+    const bool unseen = !target.sees( you );
+    const d20_roll_state state = get_d20_roll_state( you, target, unseen );
     if( show_state_message ) {
         if( state == d20_roll_state::advantage ) {
             add_msg( m_good, _( "你在这次抓取中占据优势。" ) );
@@ -1071,7 +1037,7 @@ contact_roll_result contact_d20_result( const avatar &you, const Creature &targe
         }
     }
 
-    const int roll = roll_contact_d20( state );
+    const int roll = roll_d20( state );
     if( roll == 1 ) {
         return contact_roll_result::inaccurate;
     }
@@ -1838,7 +1804,7 @@ bool throw_grabbed_vehicle( avatar &you )
     const tripoint source = veh->global_part_pos3( grabbed_part );
 
     const target_handler::trajectory trajectory = target_handler::mode_throw_object(
-                you, source, range );
+                you, source, range, true );
 
     if( trajectory.empty() ) {
         return true;
@@ -2138,7 +2104,7 @@ static void grab()
     }
 
     tripoint grabp;
-    if( grab_candidates.size() == 1 ) {
+    if( grab_candidates.size() == 1 && get_option<bool>("AUTOSELECT_SINGLE_VALID_TARGET") ) {
         grabp = grab_candidates.front();
     } else {
         shared_ptr_fast<game::draw_callback_t> grab_targets_cb =
@@ -3848,9 +3814,10 @@ static bool check_ladder_path_obstacles(const tripoint_bub_ms& start, int dist, 
 }
 
 // 向下攀爬绳梯的路径与着陆点计算
-// 逐层向下寻找第一个"可着陆点"作为目标：
+// 绳梯是从安装格垂直垂下的实体绳，逐层向下寻找第一个"可着陆点"：
+//   - 该层同格有载具部件 → 绳梯到此为止：可登车且可通过就落在这一层，否则绳梯被挡住（下不去）
 //   - 地形非空气且可通过 → 可着陆
-//   - 地形为空气但有可登车且可通过的载具部件 → 可着陆（踩到载具甲板）
+//   - 地形为空气且没有部件 → 继续往下；到绳梯末端仍无支撑则提示后下到该层
 // 中途遇生物或不可通过地形则阻挡。返回 nullopt 表示被阻挡（已输出警告）。
 struct ladder_descent_result {
     int dist;               // 向下移动的层数
@@ -3877,6 +3844,15 @@ static std::optional<ladder_descent_result> check_ladder_descent(
             return std::nullopt;
         }
 
+        // 该层同格有载具部件：绳梯垂到这里为止，站得上去就落在这层，站不上去就下不去
+        if( here.veh_at( pt ) ) {
+            if( here.passable( pt ) ) {
+                return ladder_descent_result{ i, true, true };
+            }
+            add_msg( m_warning, "绳梯被下面的载具部件挡住了！" );
+            return std::nullopt;
+        }
+
         const bool open_air = here.ter( pt ).id().str() == "t_open_air";
         if( !open_air ) {
             // 非空气地形：不可通过则阻挡，可通过则为着陆点
@@ -3887,16 +3863,9 @@ static std::optional<ladder_descent_result> check_ladder_descent(
             return ladder_descent_result{ i, false, false };
         }
 
-        // 空气地形：检查是否有可登车且可通过的载具部件作为着陆点
-        const optional_vpart_position vp = here.veh_at( pt );
-        const bool boardable = vp && vp->part_with_feature( VPFLAG_BOARDABLE, true );
-        if( boardable && here.passable( pt ) ) {
-            return ladder_descent_result{ i, true, true };
-        }
-
-        // 空气且无可着陆部件：继续往下；若是最后一层则目标无支撑
+        // 空气且没有部件：继续往下；若是最后一层则目标无支撑
         if( is_last ) {
-            return ladder_descent_result{ i, true, boardable && here.passable( pt ) };
+            return ladder_descent_result{ i, true, false };
         }
     }
     // 理论不可达
@@ -5193,6 +5162,14 @@ bool game::do_regular_action(action_id& act, avatar& player_character,
             get_option<bool>("AUTO_MINING") ? _("ON") : _("OFF"));
         break;
 
+    case ACTION_TOGGLE_AUTO_CONSUME:
+        get_options().get_option("AUTO_CONSUME").setNext();
+        get_options().save();
+        add_msg("%s已%s。",
+            get_options().get_option("AUTO_CONSUME").getMenuText(),
+            get_option<bool>("AUTO_CONSUME") ? "开启" : "关闭");
+        break;
+
     case ACTION_TOGGLE_SHOW_CREATURE_VIEW_LINE:
         get_options().get_option("显示生物视线").setNext();
         get_options().save();
@@ -5343,6 +5320,12 @@ bool game::do_regular_action(action_id& act, avatar& player_character,
 
 
         break;
+    case ACTION_存档搜索:
+
+        debug_menu::open_item_search_menu();
+
+
+        break;
 #if defined(__ANDROID__)
     case ACTION_管理扩展按键:
 
@@ -5360,6 +5343,14 @@ bool game::do_regular_action(action_id& act, avatar& player_character,
 
 
         // 标记 添加备份世界的case
+    case ACTION_WebDAV云存档: {
+
+        webdav::show_menu(true);
+
+        break;
+
+    }
+
     case actionCreateWorldBackup: {
 
         if (query_yn("确定要备份当前世界吗?")) {

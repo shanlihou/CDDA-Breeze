@@ -1777,6 +1777,13 @@
   },
   {
     "type": "keybinding",
+    "id": "EXPORT_JSON",
+    "category": "VEH_INTERACT",
+    "name": "Export vehicle to a JSON blueprint",
+    "bindings": [ { "input_method": "keyboard_any", "key": "x" } ]
+  },
+  {
+    "type": "keybinding",
     "id": "NEXT_TAB",
     "category": "VEH_INTERACT",
     "name": "Go to next tab",
@@ -1847,6 +1854,20 @@
     "category": "VEH_INTERACT",
     "name": "缩小",
     "bindings": [ { "input_method": "keyboard", "key": "Z" } ]
+  },
+  {
+    "type": "keybinding",
+    "id": "DECK_UP",
+    "category": "VEH_INTERACT",
+    "name": "切换到上一层级",
+    "bindings": [ { "input_method": "keyboard_any", "key": "+" } ]
+  },
+  {
+    "type": "keybinding",
+    "id": "DECK_DOWN",
+    "category": "VEH_INTERACT",
+    "name": "切换到下一层级",
+    "bindings": [ { "input_method": "keyboard_any", "key": "-" } ]
   },
   {
     "type": "keybinding",
@@ -2866,6 +2887,12 @@
   },
   {
     "type": "keybinding",
+    "name": "切换自动进食饮用",
+    "category": "DEFAULTMODE",
+    "id": "toggle_auto_consume"
+  },
+  {
+    "type": "keybinding",
     "name": "Toggle auto pickup",
     "category": "DEFAULTMODE",
     "id": "toggle_auto_pickup"
@@ -2892,13 +2919,15 @@
     "type": "keybinding",
     "name": "Quicksave",
     "category": "DEFAULTMODE",
-    "id": "quicksave"
+    "id": "quicksave",
+    "bindings": [ { "input_method": "keyboard_code", "key": "F5" } ]
   },
   {
     "type": "keybinding",
     "name": "Quickload",
     "category": "DEFAULTMODE",
-    "id": "quickload"
+    "id": "quickload",
+    "bindings": [ { "input_method": "keyboard_code", "key": "F9" } ]
   },
   {
     "type": "keybinding",

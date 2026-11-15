@@ -249,6 +249,15 @@ class item_contents
          */
         ret_val<item_pocket *> insert_item( const item &it, item_pocket::pocket_type pk_type );
         void force_insert_item( const item &it, item_pocket::pocket_type pk_type );
+        /**
+         * force_insert_item 的前置检查：物品能否塞进指定类型的口袋。
+         * 与 can_contain 的区别：不过滤 forbidden 口袋（尸体主口袋就是 forbidden 的，
+         * 只能靠 force_insert_item 绕过），但仍然受容积 / 重量 / 单件上限（max_item_volume）约束。
+         * 调用方应在 force_insert_item 之前先问这个——塞不下就自行处理（如掉落在地），
+         * 否则会造出读档时被 item_contents::combine 拒收的物品
+         * （"cannot fit into pocket while loading"），只能进 MIGRATION 口袋。
+         */
+        bool can_force_insert( const item &it, item_pocket::pocket_type pk_type ) const;
         bool can_unload_liquid() const;
 
         /**
@@ -349,7 +358,14 @@ class item_contents
 
         // reads the items in the MOD pocket first
         void read_mods( const item_contents &read_input );
-        void combine( const item_contents &read_input, bool convert = false, bool into_bottom = false );
+        /**
+         * 把存档侧（read_input）的物品按口袋索引合并进当前口袋布局。
+         * @param owner_desc 容器物品的标识（通常是 itype_id），仅用于失败时 debugmsg 自报身份，
+         * 例如 "error: item 55gal_drum ... of fridge"。调用方（item::deserialize / item::convert）
+         * 传 typeId().str() 即可；留空则退化为 "unknown container"。
+         */
+        void combine( const item_contents &read_input, bool convert = false, bool into_bottom = false,
+                      const std::string &owner_desc = std::string() );
 
         void serialize( JsonOut &json ) const;
         void deserialize( const JsonObject &data );

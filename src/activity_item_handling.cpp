@@ -109,6 +109,7 @@ static const itype_id itype_soap( "soap" );
 static const itype_id itype_soldering_iron( "soldering_iron" );
 static const itype_id itype_water( "water" );
 static const itype_id itype_water_clean( "water_clean" );
+static const itype_id itype_water_faucet( "water_faucet" );
 static const itype_id itype_welder( "welder" );
 
 static const quality_id qual_AXE( "AXE" );
@@ -127,8 +128,6 @@ static const trait_id trait_SAPROVORE( "SAPROVORE" );
 static const trap_str_id tr_firewood_source( "tr_firewood_source" );
 
 static const zone_type_id zone_type_( "" );
-static const zone_type_id zone_type_AUTO_DRINK( "AUTO_DRINK" );
-static const zone_type_id zone_type_AUTO_EAT( "AUTO_EAT" );
 static const zone_type_id zone_type_CAMP_STORAGE( "CAMP_STORAGE" );
 static const zone_type_id zone_type_CHOP_TREES( "CHOP_TREES" );
 static const zone_type_id zone_type_CONSTRUCTION_BLUEPRINT( "CONSTRUCTION_BLUEPRINT" );
@@ -1210,6 +1209,11 @@ static activity_reason_info find_base_construction(
     return activity_reason_info::build( do_activity_reason::BLOCKING_TILE, false, idx );
 }
 
+static bool cargo_can_be_fetched( const activity_id &act )
+{
+    return act == ACT_MULTIPLE_CONSTRUCTION || act == ACT_MULTIPLE_DIS;
+}
+
 static bool are_requirements_nearby(
     const std::vector<tripoint_bub_ms> &loot_spots, const requirement_id &needed_things,
     Character &you, const activity_id &activity_to_restore, const bool in_loot_zones,
@@ -1276,7 +1280,7 @@ static bool are_requirements_nearby(
             temp_inv.add_item_ref( elem2 );
         }
 
-        if( !in_loot_zones ) {
+        if( !in_loot_zones && cargo_can_be_fetched( activity_to_restore ) ) {
             if( const std::optional<vpart_reference> vp = here.veh_at( elem ).part_with_feature( "CARGO",
                     false ) ) {
                 vehicle &src_veh = vp->vehicle();
@@ -1842,7 +1846,7 @@ static std::vector<std::tuple<tripoint_bub_ms, itype_id, int>> requirements_map(
     map &here = get_map();
     tripoint_bub_ms src_loc = here.bub_from_abs( you.backlog.front().placement );
     for( const tripoint_bub_ms &elem : here.points_in_radius( src_loc,
-            PICKUP_RANGE - 1, PICKUP_RANGE - 1 ) ) {
+            PICKUP_RANGE - 1, 0 ) ) {
         already_there_spots.push_back( elem );
         combined_spots.push_back( elem );
     }
@@ -1880,9 +1884,11 @@ static std::vector<std::tuple<tripoint_bub_ms, itype_id, int>> requirements_map(
     }
     // a vector of every item in every tile that matches any part of the requirements.
     // will be filtered for amounts/charges afterwards.
+    const bool cargo_is_fetchable = !you.backlog.empty() &&
+                                    cargo_can_be_fetched( you.backlog.front().id() );
     for( const tripoint_bub_ms &point_elem : pickup_task ? loot_spots : combined_spots ) {
         std::map<itype_id, int> temp_map;
-        for( const item &stack_elem : here.i_at( point_elem ) ) {
+        const auto consider_stack = [&]( const item & stack_elem ) {
             for( std::vector<item_comp> &elem : req_comps ) {
                 for( item_comp &comp_elem : elem ) {
                     if( comp_elem.type == stack_elem.typeId() ) {
@@ -1931,6 +1937,17 @@ static std::vector<std::tuple<tripoint_bub_ms, itype_id, int>> requirements_map(
                         }
                         temp_map[stack_elem.typeId()] += stack_elem.count();
                     }
+                }
+            }
+        };
+        for( const item &stack_elem : here.i_at( point_elem ) ) {
+            consider_stack( stack_elem );
+        }
+        if( cargo_is_fetchable ) {
+            if( const std::optional<vpart_reference> vp = here.veh_at( point_elem ).part_with_feature( "CARGO",
+                    false ) ) {
+                for( const item &stack_elem : vp->vehicle().get_items( vp->part_index() ) ) {
+                    consider_stack( stack_elem );
                 }
             }
         }
@@ -2224,7 +2241,7 @@ static bool fetch_activity(
         for( item &veh_elem : src_veh->get_items( src_part ) ) {
             for( auto elem : mental_map_2 ) {
                 if( std::get<0>( elem ) == src_loc && veh_elem.typeId() == std::get<1>( elem ) ) {
-                    if( !you.backlog.empty() && you.backlog.front().id() == ACT_MULTIPLE_CONSTRUCTION ) {
+                    if( !you.backlog.empty() && cargo_can_be_fetched( you.backlog.front().id() ) ) {
                         move_item( you, veh_elem, veh_elem.count_by_charges() ? std::get<2>( elem ) : 1, src_loc,
                                    here.bub_from_abs( you.backlog.front().coords.back() ), src_veh, src_part, activity_to_restore );
                         return true;
@@ -3197,7 +3214,7 @@ static requirement_check_result generic_multi_activity_check_requirement(
         const tripoint_bub_ms nearby_center = act_id == ACT_MULTIPLE_CRAFT ?
                 tripoint_bub_ms( crafting_work_position( you, src_loc.raw() ) ) : src_loc;
         for( const tripoint_bub_ms &elem : here.points_in_radius( nearby_center, nearby_radius,
-                nearby_radius ) ) {
+                0 ) ) {
             combined_spots.push_back( elem );
         }
         add_basecamp_storage_to_loot_zone_list( mgr, src_loc, you, loot_zone_spots, combined_spots );
@@ -3326,7 +3343,7 @@ static requirement_check_result generic_multi_activity_check_requirement(
                     }
                     std::vector<tripoint_bub_ms> candidates;
                     for( const tripoint_bub_ms &point_elem : here.points_in_radius( nearby_center,
-                            nearby_radius, nearby_radius ) ) {
+                            nearby_radius, 0 ) ) {
                         // we don't want to place the components where they could interfere with our ( or someone else's ) construction spots
                         if( !you.sees( point_elem ) || ( std::find( local_src_set.begin(), local_src_set.end(),
                                                          point_elem ) != local_src_set.end() ) || !here.can_put_items_ter_furn( point_elem ) ) {
@@ -3906,62 +3923,59 @@ int get_auto_consume_moves( Character &you, const bool food )
         return 0;
     }
     const tripoint pos = you.pos();
-    const zone_manager &mgr = zone_manager::get_manager();
-    const zone_type_id zone_type = food ? zone_type_AUTO_EAT : zone_type_AUTO_DRINK;
     // NOLINTNEXTLINE(misc-const-correctness): map::i_at requires mutable map access on this baseline.
     map &here = get_map();
-    const std::unordered_set<tripoint_abs_ms> &dest_set =
-        mgr.get_near( zone_type, here.getglobal( pos ), ACTIVITY_SEARCH_DISTANCE, nullptr,
-                      _fac_id( you ) );
-    if( dest_set.empty() ) {
-        return 0;
-    }
     item_location best_comestible;
-    for( const tripoint_abs_ms &loc : dest_set ) {
-        if( loc.z() != you.pos().z ) {
-            continue;
-        }
 
-        const auto visit = [&]( item_location & it ) -> VisitResponse {
-            if( !you.can_consume_as_is( *it ) ) {
-                return VisitResponse::NEXT;
-            }
-            if( it->has_flag( json_flag_NO_AUTO_CONSUME ) ) {
-                return VisitResponse::NEXT;
-            }
-            if( it->is_null() || it->is_craft() || !it->is_food() || you.fun_for( *it ).first < -5 ) {
-                return VisitResponse::NEXT;
-            }
-            if( food && you.compute_effective_nutrients( *it ).kcal() < 50 ) {
-                return VisitResponse::NEXT;
-            }
-            if( !you.will_eat( *it, false ).success() ) {
-                return VisitResponse::NEXT;
-            }
-            if( !it->is_owned_by( you, true ) ) {
-                return VisitResponse::NEXT;
-            }
-            if( !food && it->get_comestible()->quench < 15 ) {
-                return VisitResponse::NEXT;
-            }
-            if( !food && it->is_watertight_container() && it->made_of( phase_id::SOLID ) ) {
-                return VisitResponse::NEXT;
-            }
-            const use_function *usef = it->type->get_use( "BLECH_BECAUSE_UNCLEAN" );
-            if( usef ) {
-                return VisitResponse::NEXT;
-            }
-            if( it->get_comestible()->add == STATIC( addiction_id( "alcohol" ) ) &&
-                !you.has_addiction( it->get_comestible()->add ) ) {
-                return VisitResponse::NEXT;
-            }
-            if( !best_comestible || comestible_sort_compare( you, it, best_comestible ) ) {
-                best_comestible = it;
-            }
+    const auto visit = [&]( item_location & it ) -> VisitResponse {
+        if( !you.can_consume_as_is( *it ) ) {
             return VisitResponse::NEXT;
-        };
+        }
+        if( it->has_flag( json_flag_NO_AUTO_CONSUME ) ) {
+            return VisitResponse::NEXT;
+        }
+        if( it->is_null() || it->is_craft() || !it->is_food() || you.fun_for( *it ).first < -5 ) {
+            return VisitResponse::NEXT;
+        }
+        if( food && you.compute_effective_nutrients( *it ).kcal() < 50 ) {
+            return VisitResponse::NEXT;
+        }
+        if( !you.will_eat( *it, false ).success() ) {
+            return VisitResponse::NEXT;
+        }
+        if( !it->is_owned_by( you, true ) ) {
+            return VisitResponse::NEXT;
+        }
+        if( !food && it->get_comestible()->quench < 15 ) {
+            return VisitResponse::NEXT;
+        }
+        if( !food && it->is_watertight_container() && it->made_of( phase_id::SOLID ) ) {
+            return VisitResponse::NEXT;
+        }
+        const use_function *usef = it->type->get_use( "BLECH_BECAUSE_UNCLEAN" );
+        if( usef ) {
+            return VisitResponse::NEXT;
+        }
+        if( it->get_comestible()->add == STATIC( addiction_id( "alcohol" ) ) &&
+            !you.has_addiction( it->get_comestible()->add ) ) {
+            return VisitResponse::NEXT;
+        }
+        if( !best_comestible || comestible_sort_compare( you, it, best_comestible ) ) {
+            best_comestible = it;
+        }
+        return VisitResponse::NEXT;
+    };
 
-        const optional_vpart_position vp = here.veh_at( here.getlocal( loc ) );
+    you.visit_items( [&]( item *it, item * ) -> VisitResponse {
+        if( !it ) {
+            return VisitResponse::NEXT;
+        }
+        item_location i_loc( you, it );
+        return visit( i_loc );
+    } );
+
+    for( const tripoint &p : here.points_in_radius( pos, 1 ) ) {
+        const optional_vpart_position vp = here.veh_at( p );
         if( vp ) {
             vehicle &veh = vp->vehicle();
             const int index = veh.part_with_feature( vp->part_index(), "CARGO", false );
@@ -3972,25 +3986,65 @@ int get_auto_consume_moves( Character &you, const bool food )
                     visit_item_contents( i_loc, visit );
                 }
             }
-        } else {
-            map_stack mapitems = here.i_at( here.getlocal( loc ) );
+        }
+        if( here.accessible_items( p ) ) {
+            map_stack mapitems = here.i_at( p );
             for( item &it : mapitems ) {
-                item_location i_loc( map_cursor( here.getlocal( loc ) ), &it );
+                item_location i_loc( map_cursor( p ), &it );
                 visit_item_contents( i_loc, visit );
             }
         }
     }
 
     if( best_comestible ) {
-        int consume_moves = Pickup::cost_to_move_item( you, *best_comestible ) *
-                            std::max( rl_dist( you.pos(), here.getlocal( best_comestible.position() ) ), 1 );
+        int consume_moves = 0;
+        if( !best_comestible.held_by( you ) ) {
+            consume_moves += Pickup::cost_to_move_item( you, *best_comestible );
+        }
+        // Consume may delete the item (e.g. finishing the last charge), so capture
+        // everything needed from it beforehand and never dereference it afterwards.
+        const std::string consumed_name = best_comestible->tname();
+        const bool was_container = best_comestible->is_container();
         consume_moves += to_moves<int>( you.get_consume_time( *best_comestible ) );
-        you.consume( best_comestible );
-        if( best_comestible.get_item() && best_comestible->is_container() ) {
+        const trinary consumed = you.consume( best_comestible );
+        if( consumed != trinary::ALL && was_container ) {
             best_comestible->on_contents_changed();
+        }
+        if( food ) {
+            add_msg("已触发自动进食：%s。", consumed_name );
+        } else {
+            add_msg("已触发自动饮用：%s。", consumed_name );
         }
         return consume_moves;
     }
+
+    if( !food ) {
+        for( const tripoint &p : here.points_in_radius( pos, 1 ) ) {
+            const optional_vpart_position vp = here.veh_at( p );
+            if( !vp || !vp->part_with_tool( itype_water_faucet ) ) {
+                continue;
+            }
+            vehicle &veh = vp->vehicle();
+            for( const int i : veh.fuel_containers ) {
+                vehicle_part &tank = veh.part( i );
+                if( tank.ammo_current() != itype_water_clean ||
+                    !tank.get_base().only_item().made_of( phase_id::LIQUID ) ) {
+                    continue;
+                }
+                item_location base_loc( vehicle_cursor( veh, i ), &tank.get_base() );
+                item_location water_loc( base_loc, &tank.get_base().only_item() );
+                if( !you.can_consume_as_is( *water_loc ) ||
+                    !you.will_eat( *water_loc, false ).success() ) {
+                    continue;
+                }
+                int consume_moves = to_moves<int>( you.get_consume_time( *water_loc ) ) + 100;
+                you.consume( water_loc );
+                add_msg("已触发自动饮用：净水（通过水龙头）。");
+                return consume_moves;
+            }
+        }
+    }
+
     return 0;
 }
 

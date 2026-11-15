@@ -10,11 +10,13 @@
 #include "calendar.h"
 #include "character.h"
 #include "construction.h"
+#include "event_bus.h"
 #include "field.h"
 #include "game.h"
 #include "item.h"
 #include "itype.h"
 #include "map.h"
+#include "options.h"
 #include "rng.h"
 #include "skill.h"
 #include "sounds.h"
@@ -281,6 +283,7 @@ void player_activity::do_turn( Character &you )
     // Only do once every two minutes to loosely simulate consume times,
     // the exact amount of time is added correctly below, here we just want to prevent eating something every second
     if( calendar::once_every( 2_minutes ) && *this && !you.is_npc() && type->valid_auto_needs() &&
+        get_option<bool>( "AUTO_FEATURES" ) && get_option<bool>( "AUTO_CONSUME" ) &&
         !you.has_effect( effect_nausea ) ) {
         if( you.stomach.contains() <= you.stomach.capacity( you ) / 4 && you.get_kcal_percent() < 0.95f &&
             !no_food_nearby_for_auto_consume ) {
@@ -389,6 +392,10 @@ void player_activity::do_turn( Character &you )
     if( *this && moves_left <= 0 ) {
         // Note: For some activities "finish" is a misnomer; that's why we explicitly check if the
         // type is ACT_NULL below.
+        // 0.H 兼容层：活动正常结束事件（mod 的 eoc_type: EVENT + required_event:
+        // character_finished_activity 依赖它）。用字符串承载活动 id。
+        get_event_bus().send<event_type::character_finished_activity>( you.getID(), type.str(),
+                false );
         if( actor ) {
             actor->finish( *this, you );
         } else {
@@ -421,6 +428,8 @@ void player_activity::canceled( Character &who )
     } else {
         activity_handlers::butcher_canceled( this, &who );
     }
+    // 0.H 兼容层：活动被取消事件（canceled = true）
+    get_event_bus().send<event_type::character_finished_activity>( who.getID(), type.str(), true );
 }
 
 float player_activity::exertion_level() const

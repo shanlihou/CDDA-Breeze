@@ -306,7 +306,7 @@ void map::set_memory_seen_cache_dirty( const tripoint &p )
     }
 }
 
-void map::invalidate_map_cache( const int zlev )
+void map::invalidate_map_cache( const int zlev, const bool pathfinding )
 {
     if( inbounds_z( zlev ) ) {
         level_cache &ch = get_cache( zlev );
@@ -314,6 +314,12 @@ void map::invalidate_map_cache( const int zlev )
         ch.seen_cache_dirty = true;
         ch.outside_cache_dirty = true;
         set_transparency_cache_dirty( zlev );
+        if( pathfinding ) {
+            // This is the hook for "map content may have changed without going
+            // through the regular setters", so the pathfinding data of the level
+            // has to go as well.
+            set_pathfinding_cache_dirty( zlev );
+        }
     }
 }
 
@@ -608,11 +614,12 @@ void map::destroy_vehicle( vehicle *veh )
 
 void map::on_vehicle_moved( const int smz )
 {
-    set_outside_cache_dirty( smz );
-    set_transparency_cache_dirty( smz );
-    set_floor_cache_dirty( smz );
-    set_floor_cache_dirty( smz + 1 );
-    set_pathfinding_cache_dirty( smz );
+    for( int z = smz; z <= smz + MAX_VEHICLE_DECK; ++z ) {
+        set_outside_cache_dirty( z );
+        set_transparency_cache_dirty( z );
+        set_floor_cache_dirty( z );
+        set_pathfinding_cache_dirty( z );
+    }
 }
 
 void map::vehmove()
@@ -1445,13 +1452,50 @@ bool map::displace_vehicle( vehicle &veh, const tripoint &dp, const bool adjust_
     const tripoint_bub_ms src = veh.pos_bub();
     // handle vehicle ramps
     int ramp_offset = 0;
-    if( adjust_pos ) {
-        if( has_flag( ter_furn_flag::TFLAG_RAMP_UP, src + dp ) ) {
-            ramp_offset += 1;
-            veh.is_on_ramp = true;
-        } else if( has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, src + dp ) ) {
-            ramp_offset -= 1;
-            veh.is_on_ramp = true;
+    bool stacked_decks = false;
+    for( int i = 0; i < veh.num_parts(); i++ ) {
+        if( !veh.part( i ).removed && veh.part( i ).mount_z > 0 ) {
+            stacked_decks = true;
+            break;
+        }
+    }
+    if( adjust_pos && !veh.is_flying_in_air() ) {
+        if( stacked_decks ) {
+            const tripoint base = veh.global_pos3();
+            int lowest = 1;
+            bool any_col = false;
+            for( int i = 0; i < veh.num_parts(); i++ ) {
+                const vehicle_part &vp = veh.part( i );
+                if( vp.removed || vp.mount_z != 0 ) {
+                    continue;
+                }
+                const tripoint cur = base + vp.precalc[0];
+                const tripoint next = base + vp.precalc[1];
+                const tripoint rc( next.x + dp.x, next.y + dp.y, cur.z );
+                int col = cur.z - base.z;
+                if( has_flag( ter_furn_flag::TFLAG_RAMP_UP, rc ) ) {
+                    col += 1;
+                } else if( has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, rc ) ) {
+                    col -= 1;
+                }
+                col = std::min( 1, std::max( -1, col ) );
+                lowest = std::min( lowest, col );
+                any_col = true;
+            }
+            ramp_offset = any_col ? lowest : 0;
+            if( ramp_offset != 0 ) {
+                veh.is_on_ramp = true;
+            }
+        } else {
+            bool ramp_up = has_flag( ter_furn_flag::TFLAG_RAMP_UP, src + dp );
+            bool ramp_down = has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, src + dp );
+            if( ramp_up ) {
+                ramp_offset += 1;
+                veh.is_on_ramp = true;
+            } else if( ramp_down ) {
+                ramp_offset -= 1;
+                veh.is_on_ramp = true;
+            }
         }
     }
 
@@ -1553,9 +1597,24 @@ bool map::displace_vehicle( vehicle &veh, const tripoint &dp, const bool adjust_
             // ramps make everything super tricky
             int psg_offset_z = -ramp_offset;
             tripoint next_pos = veh_part.precalc[1];
-            if( has_flag( ter_furn_flag::TFLAG_RAMP_UP, src + dp + next_pos ) ) {
+            if( stacked_decks ) {
+                int col_ramp = next_pos.z - veh_part.mount_z;
+                if( !veh.is_flying_in_air() ) {
+                    const tripoint rc( dst.x() + next_pos.x, dst.y() + next_pos.y,
+                                       src.z() + next_pos.z - veh_part.mount_z );
+                    if( has_flag( ter_furn_flag::TFLAG_RAMP_UP, rc ) ) {
+                        col_ramp += 1;
+                    } else if( has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, rc ) ) {
+                        col_ramp -= 1;
+                    }
+                }
+                col_ramp = std::min( 1, std::max( -1, col_ramp ) );
+                psg_offset_z = veh_part.mount_z + col_ramp - ramp_offset - next_pos.z;
+            } else if( !veh.is_flying_in_air() &&
+                       has_flag( ter_furn_flag::TFLAG_RAMP_UP, src + dp + next_pos ) ) {
                 psg_offset_z += 1;
-            } else if( has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, src + dp + next_pos ) ) {
+            } else if( !veh.is_flying_in_air() &&
+                       has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, src + dp + next_pos ) ) {
                 psg_offset_z -= 1;
             }
 
@@ -1837,7 +1896,7 @@ bool map::furn_set( const tripoint &p, const furn_id &new_furniture, const bool 
     }
 
     // TODO: Limit to changes that affect move cost, traps and stairs
-    set_pathfinding_cache_dirty( p.z );
+    set_pathfinding_cache_dirty( p );
 
     // Make sure the furniture falls if it needs to
     support_dirty( p );
@@ -2282,7 +2341,7 @@ bool map::ter_set( const tripoint &p, const ter_id &new_terrain, bool avoid_crea
         set_visitable_zones_cache_dirty();
     }
     // TODO: Limit to changes that affect move cost, traps and stairs
-    set_pathfinding_cache_dirty( p.z );
+    set_pathfinding_cache_dirty( p );
 
     tripoint above( p.xy(), p.z + 1 );
     // Make sure that if we supported something and no longer do so, it falls down
@@ -2597,8 +2656,9 @@ bool map::valid_move( const tripoint &from, const tripoint &to,
         // 只有可登上的车辆部件提供可行走的表面。
         // 不可登上的部件（气球、旋翼、框架等）不应阻止从边缘坠落。
         bool has_boardable = false;
-        const point mount = veh_up->part( part_up ).mount;
-        for( const int pid : veh_up->parts_at_relative( mount, true ) ) {
+        const vehicle_part &up_part = veh_up->part( part_up );
+        for( const int pid : veh_up->parts_at_relative( up_part.mount, true, false,
+                up_part.mount_z ) ) {
             if( veh_up->part_flag( pid, VPFLAG_BOARDABLE ) ) {
                 has_boardable = true;
                 break;
@@ -2676,6 +2736,20 @@ int map::climb_difficulty( const tripoint &p ) const
     return std::max( 0, best_difficulty - blocks_movement );
 }
 
+// 绳梯是从安装格垂直垂下的实体绳：中间任一层同格只要存在载具部件，绳梯就垂不过去。
+// 两个端点不算（安装层是起点，目的层是绳梯末端或落脚处）。
+static bool rope_line_blocked( const map &here, const point &xy, int z_from, int z_to )
+{
+    const int lo = std::min( z_from, z_to );
+    const int hi = std::max( z_from, z_to );
+    for( int z = lo + 1; z < hi; ++z ) {
+        if( here.veh_at( tripoint( xy, z ) ) ) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::pair<bool, tripoint_bub_ms> map::has_rope_at( tripoint_bub_ms pt, bool find_up ) const
 {
     std::vector<tripoint_bub_ms> candidates;
@@ -2690,6 +2764,10 @@ std::pair<bool, tripoint_bub_ms> map::has_rope_at( tripoint_bub_ms pt, bool find
         const int part = entry.second.second;
         const int ladder_len = veh->part( part ).info().ladder_length();
         if( std::abs( pos.z() - pt.z() ) + 1 > ladder_len ) {
+            continue;
+        }
+        // 绳梯的垂落线被中间层的部件挡住时，够不到 pt
+        if( rope_line_blocked( *this, pt.xy().raw(), pos.z(), pt.z() ) ) {
             continue;
         }
         if( find_up && pos.z() > pt.z() ) {
@@ -2747,7 +2825,7 @@ std::optional<tripoint_bub_ms> map::rope_ladder_hanging_at( const tripoint_bub_m
     const int dist = rope_top.z() - pt.z();
 
     // 静态障碍检查（参考 check_ladder_path_obstacles，但不查生物以避免渲染闪烁）
-    // 从绳梯顶部往下到 pt（含 pt），中途有不可通过地形或可登车载具部件则被阻挡
+    // 从绳梯顶部往下到 pt（含 pt），中途有不可通过地形或任何载具部件则被挡住
     for( int i = 1; i <= dist; i++ ) {
         tripoint_bub_ms check_pt = rope_top;
         check_pt.z() -= i;
@@ -2756,12 +2834,9 @@ std::optional<tripoint_bub_ms> map::rope_ladder_hanging_at( const tripoint_bub_m
         if( impassable_ter_furn( check_pt.raw() ) ) {
             return std::nullopt;
         }
-        // 可登车载具部件（仅中途，不含目标点）
-        if( !is_destination ) {
-            const optional_vpart_position vp = veh_at( check_pt );
-            if( vp && vp->part_with_feature( VPFLAG_BOARDABLE, true ) ) {
-                return std::nullopt;
-            }
+        // 载具部件（仅中途，不含目标点）：绳梯垂不到这一层以下
+        if( !is_destination && veh_at( check_pt ) ) {
+            return std::nullopt;
         }
     }
     return rope_top;
@@ -3681,7 +3756,7 @@ bool map::terrain_moppable( const tripoint_bub_ms &p )
     // Moppable vehicles ( blood splatter )
     if( const optional_vpart_position vp = veh_at( p ) ) {
         vehicle *const veh = &vp->vehicle();
-        std::vector<int> parts_here = veh->parts_at_relative( vp->mount(), true );
+        std::vector<int> parts_here = veh->parts_at_relative( vp->mount(), true, false, vp->mount_z() );
         for( int elem : parts_here ) {
             if( veh->part( elem ).blood > 0 ) {
                 return true;
@@ -3726,7 +3801,7 @@ bool map::mop_spills( const tripoint_bub_ms &p )
 
     if( const optional_vpart_position vp = veh_at( p ) ) {
         vehicle *const veh = &vp->vehicle();
-        std::vector<int> parts_here = veh->parts_at_relative( vp->mount(), true );
+        std::vector<int> parts_here = veh->parts_at_relative( vp->mount(), true, false, vp->mount_z() );
         for( int &elem : parts_here ) {
             if( veh->part( elem ).blood > 0 ) {
                 veh->part( elem ).blood = 0;
@@ -6913,6 +6988,8 @@ void map::trap_set( const tripoint &p, const trap_id &type )
     if( type != tr_null ) {
         traplocs[type.to_i()].push_back( p );
     }
+    // Traps are part of the cached special flags (PF_TRAP)
+    set_pathfinding_cache_dirty( p );
 }
 
 void map::trap_set( const tripoint_bub_ms &p, const trap_id &type )
@@ -6945,6 +7022,8 @@ void map::remove_trap( const tripoint &p )
         if( iter != traps.end() ) {
             traps.erase( iter );
         }
+        // Traps are part of the cached special flags (PF_TRAP)
+        set_pathfinding_cache_dirty( p );
     }
 }
 
@@ -7221,7 +7300,7 @@ void map::clear_fields( const tripoint &p )
     point l;
     submap *const current_submap = unsafe_get_submap_at( p, l );
     current_submap->clear_fields( l );
-    set_pathfinding_cache_dirty( p.z );
+    set_pathfinding_cache_dirty( p );
 }
 
 void map::on_field_modified( const tripoint &p, const field_type &fd_type )
@@ -7245,7 +7324,7 @@ void map::on_field_modified( const tripoint &p, const field_type &fd_type )
         }
     }
     if( affects_move_cost ) {
-        set_pathfinding_cache_dirty( p.z );
+        set_pathfinding_cache_dirty( p );
     }
 
     // Ensure blood type fields don't hang in the air
@@ -7263,7 +7342,7 @@ void map::add_splatter( const field_type_id &type, const tripoint &where, int in
         if( const optional_vpart_position vp = veh_at( where ) ) {
             vehicle *const veh = &vp->vehicle();
             // Might be -1 if all the vehicle's parts at where are marked for removal
-            const int part = veh->part_displayed_at( vp->mount(), true );
+            const int part = veh->part_displayed_at( vp->mount(), true, true, true, vp->mount_z() );
             if( part != -1 ) {
                 veh->part( part ).blood += 200 * std::min( intensity, 3 ) / 3;
                 return;
@@ -8439,6 +8518,113 @@ shift_bitset_cache<MAPSIZE_X, SEEX>( std::bitset<MAPSIZE_X *MAPSIZE_X> &cache,
 template void
 shift_bitset_cache<MAPSIZE, 1>( std::bitset<MAPSIZE *MAPSIZE> &cache, const point &s );
 
+// Shifts a per-tile pathfinding array to follow a map window shift of @p sp submaps.
+// The window content moves the same way @ref map::copy_grid moves submaps, so tile
+// (x, y) of the new window holds what used to be at (x + sp.x * SEEX, y + sp.y * SEEY).
+template<typename T>
+static void shift_pathfinding_array( cata::mdarray<T, point_bub_ms> &arr, const point &sp )
+{
+    const int shift_x = sp.x * SEEX;
+    const int shift_y = sp.y * SEEY;
+    if( shift_x == 0 && shift_y == 0 ) {
+        return;
+    }
+
+    // Columns (fixed x) are contiguous in memory, so each of these copies is a memmove
+    if( shift_y > 0 ) {
+        for( int x = 0; x < MAPSIZE_X; ++x ) {
+            std::memmove( &arr[x][0], &arr[x][shift_y],
+                          sizeof( T ) * static_cast<size_t>( MAPSIZE_Y - shift_y ) );
+        }
+    } else if( shift_y < 0 ) {
+        const int n = -shift_y;
+        for( int x = 0; x < MAPSIZE_X; ++x ) {
+            std::memmove( &arr[x][n], &arr[x][0],
+                          sizeof( T ) * static_cast<size_t>( MAPSIZE_Y - n ) );
+        }
+    }
+
+    // Walk the columns in the direction that keeps the source data intact
+    if( shift_x > 0 ) {
+        for( int x = 0; x < MAPSIZE_X - shift_x; ++x ) {
+            std::memcpy( &arr[x][0], &arr[x + shift_x][0], sizeof( T ) * MAPSIZE_Y );
+        }
+    } else if( shift_x < 0 ) {
+        const int n = -shift_x;
+        for( int x = MAPSIZE_X - 1; x >= n; --x ) {
+            std::memcpy( &arr[x][0], &arr[x - n][0], sizeof( T ) * MAPSIZE_Y );
+        }
+    }
+}
+
+void map::shift_pathfinding_cache( const point &sp )
+{
+    if( sp == point_zero ) {
+        return;
+    }
+
+    for( int zlev = -OVERMAP_DEPTH; zlev <= OVERMAP_HEIGHT; zlev++ ) {
+        pathfinding_cache &cache = get_pathfinding_cache( zlev );
+        if( cache.dirty ) {
+            // A wholesale rebuild is already pending and will overwrite everything
+            continue;
+        }
+
+        const level_cache *lc = get_cache_lazy( zlev );
+        if( lc != nullptr && !lc->vehicle_list.empty() ) {
+            // Vehicle parts carry their own move cost and the vehicle caches are
+            // rebuilt as part of the shift, so stay conservative for such levels.
+            set_pathfinding_cache_dirty( zlev );
+            continue;
+        }
+
+        shift_pathfinding_array( cache.cost, sp );
+        shift_pathfinding_array( cache.special, sp );
+        // The granular dirty flags follow their submap into the new window:
+        // new( sm ) takes over the flag of old( sm + sp )
+        {
+            std::bitset<MAPSIZE * MAPSIZE> shifted;
+            for( int smy = 0; smy < my_MAPSIZE; ++smy ) {
+                const int sy = smy + sp.y;
+                if( sy < 0 || sy >= my_MAPSIZE ) {
+                    continue;
+                }
+                for( int smx = 0; smx < my_MAPSIZE; ++smx ) {
+                    const int sx = smx + sp.x;
+                    if( sx < 0 || sx >= my_MAPSIZE ) {
+                        continue;
+                    }
+                    if( cache.submap_dirty.test( static_cast<size_t>( sy ) * my_MAPSIZE + sx ) ) {
+                        shifted.set( static_cast<size_t>( smy ) * my_MAPSIZE + smx );
+                    }
+                }
+            }
+            cache.submap_dirty = shifted;
+        }
+
+        // Whatever wrapped around at the leading edge is stale data, and the
+        // submaps loaded there by map::shift may not have been marked yet.
+        if( sp.x > 0 ) {
+            for( int smy = 0; smy < my_MAPSIZE; ++smy ) {
+                cache.submap_dirty.set( static_cast<size_t>( smy ) * my_MAPSIZE + my_MAPSIZE - 1 );
+            }
+        } else if( sp.x < 0 ) {
+            for( int smy = 0; smy < my_MAPSIZE; ++smy ) {
+                cache.submap_dirty.set( static_cast<size_t>( smy ) * my_MAPSIZE );
+            }
+        }
+        if( sp.y > 0 ) {
+            for( int smx = 0; smx < my_MAPSIZE; ++smx ) {
+                cache.submap_dirty.set( static_cast<size_t>( my_MAPSIZE - 1 ) * my_MAPSIZE + smx );
+            }
+        } else if( sp.y < 0 ) {
+            for( int smx = 0; smx < my_MAPSIZE; ++smx ) {
+                cache.submap_dirty.set( smx );
+            }
+        }
+    }
+}
+
 void map::shift( const point &sp )
 {
 
@@ -8481,6 +8667,13 @@ void map::shift( const point &sp )
             veh->zones_dirty = true;
         }
     }
+
+    // Keep the per-tile pathfinding data aligned with the map window.  This has to
+    // happen before the submaps are copied/loaded below, and while the level vehicle
+    // caches are still populated (they are cleared just afterwards).
+    // Previously the whole z-level cache was dropped for all 21 levels on every map
+    // shift, which made every monster on every z-level pay a full level rebuild.
+    shift_pathfinding_cache( sp );
 
     // Shift the map sx submaps to the right and sy submaps down.
     // sx and sy should never be bigger than +/-1.
@@ -8689,7 +8882,8 @@ void map::loadn(const tripoint& grid, const bool update_vehicles)
     set_seen_cache_dirty( grid.z );
     set_outside_cache_dirty( grid.z );
     set_floor_cache_dirty( grid.z );
-    set_pathfinding_cache_dirty( grid.z );
+    // Only this submap was (re)loaded, so only it needs its pathfinding data rebuilt
+    set_pathfinding_cache_dirty( grid.z, grid.xy() );
     setsubmap( gridn, tmpsub );
     if( !tmpsub->active_items.empty() ) {
         submaps_with_active_items_dirty.emplace(grid_abs_sub);
@@ -10596,8 +10790,39 @@ pathfinding_cache &map::get_pathfinding_cache( int zlev ) const
 void map::set_pathfinding_cache_dirty( const int zlev )
 {
     if( inbounds_z( zlev ) ) {
-        get_pathfinding_cache( zlev ).dirty = true;
+        pathfinding_cache &cache = get_pathfinding_cache( zlev );
+        cache.dirty = true;
+        // A wholesale rebuild also covers everything listed as granular-dirty
+        cache.submap_dirty.reset();
     }
+}
+
+void map::set_pathfinding_cache_dirty( const int zlev, const point &sm )
+{
+    if( !inbounds_z( zlev ) ) {
+        return;
+    }
+    pathfinding_cache &cache = get_pathfinding_cache( zlev );
+    if( cache.dirty ) {
+        // The whole level is already invalidated, nothing more to remember
+        return;
+    }
+    if( sm.x < 0 || sm.x >= my_MAPSIZE || sm.y < 0 || sm.y >= my_MAPSIZE ) {
+        // Outside of the map window: be conservative and invalidate the whole level
+        set_pathfinding_cache_dirty( zlev );
+        return;
+    }
+    cache.submap_dirty.set( static_cast<size_t>( sm.y ) * my_MAPSIZE + sm.x );
+}
+
+void map::set_pathfinding_cache_dirty( const tripoint &p )
+{
+    if( !inbounds( p ) ) {
+        // The pathfinding cache only covers tiles inside the map window,
+        // so an out of bounds tile cannot invalidate anything
+        return;
+    }
+    set_pathfinding_cache_dirty( p.z, point( p.x / SEEX, p.y / SEEY ) );
 }
 
 void map::queue_main_cleanup()
@@ -10624,7 +10849,7 @@ const pathfinding_cache &map::get_pathfinding_cache_ref( int zlev ) const
         return *pathfinding_caches[ OVERMAP_DEPTH ];
     }
     pathfinding_cache &cache = get_pathfinding_cache( zlev );
-    if( cache.dirty ) {
+    if( cache.dirty || cache.submap_dirty.any() ) {
         update_pathfinding_cache( zlev );
     }
 
@@ -10634,83 +10859,135 @@ const pathfinding_cache &map::get_pathfinding_cache_ref( int zlev ) const
 void map::update_pathfinding_cache( int zlev ) const
 {
     pathfinding_cache &cache = get_pathfinding_cache( zlev );
-    if( !cache.dirty ) {
+    if( !cache.dirty && cache.submap_dirty.none() ) {
         return;
     }
 
-    std::uninitialized_fill_n( &cache.special[0][0], MAPSIZE_X * MAPSIZE_Y, PF_NORMAL );
-    cache.cost.fill( static_cast<int16_t>( -1 ) );
+    if( cache.dirty ) {
+        std::uninitialized_fill_n( &cache.special[0][0], MAPSIZE_X * MAPSIZE_Y, PF_NORMAL );
+        cache.cost.fill( static_cast<int16_t>( -1 ) );
 
-    for( int smx = 0; smx < my_MAPSIZE; ++smx ) {
-        for( int smy = 0; smy < my_MAPSIZE; ++smy ) {
-            const submap *cur_submap = get_submap_at_grid( { smx, smy, zlev } );
-            if( !cur_submap ) {
-                return;
+        for( int smx = 0; smx < my_MAPSIZE; ++smx ) {
+            for( int smy = 0; smy < my_MAPSIZE; ++smy ) {
+                update_pathfinding_cache_submap( zlev, smx, smy );
             }
-
-            tripoint p( 0, 0, zlev );
-
-            for( int sx = 0; sx < SEEX; ++sx ) {
-                p.x = sx + smx * SEEX;
-                for( int sy = 0; sy < SEEY; ++sy ) {
-                    p.y = sy + smy * SEEY;
-
-                    pf_special cur_value = PF_NORMAL;
-
-                    const_maptile tile( cur_submap, point( sx, sy ) );
-
-                    const ter_t &terrain = tile.get_ter_t();
-                    const furn_t &furniture = tile.get_furn_t();
-                    const field &field = tile.get_field();
-                    int part;
-                    const vehicle *veh = veh_at_internal( p, part );
-
-                    const int cost = move_cost_internal( furniture, terrain, field, veh, part );
-                    cache.cost[p.x][p.y] = static_cast<int16_t>( veh == nullptr ? cost :
-                                           move_cost_internal( furniture, terrain, field, nullptr, -1 ) );
-
-                    if( cost > 2 ) {
-                        cur_value |= PF_SLOW;
-                    } else if( cost <= 0 ) {
-                        cur_value |= PF_WALL;
-                        if( terrain.has_flag( ter_furn_flag::TFLAG_CLIMBABLE ) ) {
-                            cur_value |= PF_CLIMBABLE;
-                        }
-                    }
-
-                    if( veh != nullptr ) {
-                        cur_value |= PF_VEHICLE;
-                    }
-
-                    for( const auto &fld : tile.get_field() ) {
-                        const field_entry &cur = fld.second;
-                        if( cur.is_dangerous() ) {
-                            cur_value |= PF_FIELD;
-                        }
-                    }
-
-                    if( !tile.get_trap_t().is_benign() || !terrain.trap.obj().is_benign() ) {
-                        cur_value |= PF_TRAP;
-                    }
-
-                    if( terrain.has_flag( ter_furn_flag::TFLAG_GOES_DOWN ) ||
-                        terrain.has_flag( ter_furn_flag::TFLAG_GOES_UP ) ||
-                        terrain.has_flag( ter_furn_flag::TFLAG_RAMP ) || terrain.has_flag( ter_furn_flag::TFLAG_RAMP_UP ) ||
-                        terrain.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN ) ) {
-                        cur_value |= PF_UPDOWN;
-                    }
-
-                    if( terrain.has_flag( ter_furn_flag::TFLAG_SHARP ) ) {
-                        cur_value |= PF_SHARP;
-                    }
-
-                    cache.special[p.x][p.y] = cur_value;
+        }
+        cache.dirty = false;
+    } else {
+        // Only the submaps whose content actually changed have to be recomputed
+        for( int smy = 0; smy < my_MAPSIZE; ++smy ) {
+            for( int smx = 0; smx < my_MAPSIZE; ++smx ) {
+                if( cache.submap_dirty.test( static_cast<size_t>( smy ) * my_MAPSIZE + smx ) ) {
+                    update_pathfinding_cache_submap( zlev, smx, smy );
                 }
             }
         }
     }
 
-    cache.dirty = false;
+    cache.submap_dirty.reset();
+}
+
+void map::update_pathfinding_cache_submap( int zlev, int smx, int smy ) const
+{
+    pathfinding_cache &cache = get_pathfinding_cache( zlev );
+    const submap *cur_submap = get_submap_at_grid( { smx, smy, zlev } );
+
+    tripoint p( 0, 0, zlev );
+
+    if( cur_submap == nullptr ) {
+        // Unloaded submap: store the "no cached value" marker so that
+        // cached_move_cost() falls back to a direct move_cost() query.
+        // Note: this must never leave the cache dirty forever.
+        for( int sx = 0; sx < SEEX; ++sx ) {
+            p.x = sx + smx * SEEX;
+            for( int sy = 0; sy < SEEY; ++sy ) {
+                p.y = sy + smy * SEEY;
+                cache.special[p.x][p.y] = PF_NORMAL;
+                cache.cost[p.x][p.y] = static_cast<int16_t>( -1 );
+            }
+        }
+        return;
+    }
+
+    for( int sx = 0; sx < SEEX; ++sx ) {
+        p.x = sx + smx * SEEX;
+        for( int sy = 0; sy < SEEY; ++sy ) {
+            p.y = sy + smy * SEEY;
+
+            pf_special cur_value = PF_NORMAL;
+
+            const_maptile tile( cur_submap, point( sx, sy ) );
+
+            const ter_t &terrain = tile.get_ter_t();
+            const furn_t &furniture = tile.get_furn_t();
+            const field &field = tile.get_field();
+            int part;
+            const vehicle *veh = veh_at_internal( p, part );
+
+            const int cost = move_cost_internal( furniture, terrain, field, veh, part );
+            cache.cost[p.x][p.y] = static_cast<int16_t>( veh == nullptr ? cost :
+                                   move_cost_internal( furniture, terrain, field, nullptr, -1 ) );
+
+            if( cost > 2 ) {
+                cur_value |= PF_SLOW;
+            } else if( cost <= 0 ) {
+                cur_value |= PF_WALL;
+                if( terrain.has_flag( ter_furn_flag::TFLAG_CLIMBABLE ) ) {
+                    cur_value |= PF_CLIMBABLE;
+                }
+            }
+
+            if( veh != nullptr ) {
+                cur_value |= PF_VEHICLE;
+            }
+
+            for( const auto &fld : tile.get_field() ) {
+                const field_entry &cur = fld.second;
+                if( cur.is_dangerous() ) {
+                    cur_value |= PF_FIELD;
+                }
+            }
+
+            if( !tile.get_trap_t().is_benign() || !terrain.trap.obj().is_benign() ) {
+                cur_value |= PF_TRAP;
+            }
+
+            if( terrain.has_flag( ter_furn_flag::TFLAG_GOES_DOWN ) ||
+                terrain.has_flag( ter_furn_flag::TFLAG_GOES_UP ) ||
+                terrain.has_flag( ter_furn_flag::TFLAG_RAMP ) || terrain.has_flag( ter_furn_flag::TFLAG_RAMP_UP ) ||
+                terrain.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN ) ) {
+                cur_value |= PF_UPDOWN;
+            }
+
+            if( terrain.has_flag( ter_furn_flag::TFLAG_SHARP ) ) {
+                cur_value |= PF_SHARP;
+            }
+
+            // Vertical transitions and open shafts, with the same terrain-or-furniture
+            // semantics as map::has_flag(), so that sound propagation can test them
+            // without any per-tile object lookups.
+            if( terrain.has_flag( ter_furn_flag::TFLAG_GOES_UP ) ||
+                furniture.has_flag( ter_furn_flag::TFLAG_GOES_UP ) ||
+                terrain.has_flag( ter_furn_flag::TFLAG_RAMP_UP ) ||
+                furniture.has_flag( ter_furn_flag::TFLAG_RAMP_UP ) ) {
+                cur_value |= PF_VERTICAL_UP;
+            }
+
+            if( terrain.has_flag( ter_furn_flag::TFLAG_GOES_DOWN ) ||
+                furniture.has_flag( ter_furn_flag::TFLAG_GOES_DOWN ) ||
+                terrain.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN ) ||
+                furniture.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN ) ) {
+                cur_value |= PF_VERTICAL_DOWN;
+            }
+
+            if( terrain.has_flag( ter_furn_flag::TFLAG_NO_FLOOR ) ||
+                furniture.has_flag( ter_furn_flag::TFLAG_NO_FLOOR ) ) {
+                cur_value |= PF_NO_FLOOR;
+            }
+
+            cache.special[p.x][p.y] = cur_value;
+        }
+    }
 }
 
 void map::clip_to_bounds( tripoint &p ) const

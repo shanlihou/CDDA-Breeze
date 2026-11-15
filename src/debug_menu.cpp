@@ -9,6 +9,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <cstdio>
 #include <functional>
 #include <iomanip> // IWYU pragma: keep
 #include <iostream>
@@ -89,8 +90,11 @@
 #include "output.h"
 #include "overmap.h"
 #include "overmap_ui.h"
+#include "mapbuffer.h"
 #include "overmapbuffer.h"
+#include "submap.h"
 #include "path_info.h" // IWYU pragma: keep
+#include "requirements.h"   // quality, all_loaded_qualities()
 #include "pimpl.h"
 #include "point.h"
 #include "popup.h"
@@ -110,6 +114,7 @@
 #include "ui_manager.h"
 #include "units.h"
 #include "units_utility.h"
+#include "veh_appliance.h"
 #include "veh_type.h"
 #include "vehicle.h"
 #include "vitamin.h"
@@ -230,6 +235,7 @@ std::string enum_to_string<debug_menu::debug_menu_index>( debug_menu::debug_menu
         case debug_menu::debug_menu_index::GENERATE_EFFECT_LIST: return "GENERATE_EFFECT_LIST";
         case debug_menu::debug_menu_index::ACTIVATE_EOC: return "ACTIVATE_EOC";
         case debug_menu::debug_menu_index::EXPORT_OVERMAP_SPECIAL: return "EXPORT_OVERMAP_SPECIAL";
+        case debug_menu::debug_menu_index::SPAWN_COLD_ROOM_SAMPLE: return "SPAWN_COLD_ROOM_SAMPLE";
         // *INDENT-ON*
         case debug_menu::debug_menu_index::last:
             break;
@@ -556,6 +562,7 @@ static int map_uilist()
         { uilist_entry( debug_menu_index::NESTED_MAPGEN, true, 'n', _( "Spawn nested mapgen" ) ) },
         { uilist_entry( debug_menu_index::EDIT_CAMP_LARDER, true, 'l', _( "Edit the faction camp larder" ) ) },
         { uilist_entry( debug_menu_index::EXPORT_OVERMAP_SPECIAL, true, 'E', "导出大地图特殊地点")},
+        { uilist_entry( debug_menu_index::SPAWN_COLD_ROOM_SAMPLE, true, 'c', "生成冷库样例（分体空调）")},
     };
 
     return uilist( _( "Map…" ), uilist_initializer );
@@ -2573,6 +2580,1464 @@ static void debug_menu_force_temperature()
     }
 }
 
+// --- 存档物品通配符搜索：扫描地面/家具存储/载具货舱，结果本地缓存（最多 10 条历史）---
+
+struct item_search_hit {
+    std::string name;             // 物品显示名
+    std::string type_id;          // 物品类型 id
+    tripoint_abs_ms pos;          // 绝对坐标
+    std::string location;         // on ground / in furniture: X / in vehicle: X
+    std::vector<std::string> container_path; // 容器内递归路径（不含物品本身）
+};
+
+struct item_search_record {
+    int id = 0;
+    std::string kind;            // 搜索种类键名：item/food/function/vehicle/furniture
+                                 // （旧版记录没有该字段，加载时按 pattern 推断）
+    std::string pattern;         // 展示标签（历史列表 / 结果标题用）
+    std::string query;           // “历史搜索”重新搜索用的原始输入（food 不需要，为空；
+                                 //  旧版记录加载时从 pattern 推断）
+    std::string world;
+    int generated_turn = 0;
+    std::vector<item_search_hit> hits;
+};
+
+// 搜索种类：第一层菜单的四个类目 + 物品类目下的“新鲜食物”子模式
+enum class item_search_kind {
+    item,       // 物品通配符
+    food,       // 新鲜食物（未腐败）
+    function,   // 按工具功能 / 品质
+    vehicle,    // 载具组件
+    furniture   // 家具
+};
+
+// 种类 <-> 历史文件里的键名
+static const char *item_search_kind_key( item_search_kind kind )
+{
+    switch( kind ) {
+        case item_search_kind::item:
+            return "item";
+        case item_search_kind::food:
+            return "food";
+        case item_search_kind::function:
+            return "function";
+        case item_search_kind::vehicle:
+            return "vehicle";
+        case item_search_kind::furniture:
+            return "furniture";
+    }
+    return "item";
+}
+
+// 键名 -> 种类；无法识别时按 item 处理（兼容未知/损坏数据）
+static item_search_kind item_search_kind_from_key( const std::string &key )
+{
+    if( key == "food" ) {
+        return item_search_kind::food;
+    }
+    if( key == "function" ) {
+        return item_search_kind::function;
+    }
+    if( key == "vehicle" ) {
+        return item_search_kind::vehicle;
+    }
+    if( key == "furniture" ) {
+        return item_search_kind::furniture;
+    }
+    return item_search_kind::item;
+}
+
+// 种类显示名（菜单标题 / 历史列表用）
+static std::string item_search_kind_label( item_search_kind kind )
+{
+    switch( kind ) {
+        case item_search_kind::item:
+            return _( "Items" );
+        case item_search_kind::food:
+            return _( "Fresh food" );
+        case item_search_kind::function:
+            return _( "Tool function" );
+        case item_search_kind::vehicle:
+            return _( "Vehicle components" );
+        case item_search_kind::furniture:
+            return _( "Furniture" );
+    }
+    return _( "Items" );
+}
+
+// 旧版历史记录（没有 kind 字段）按 pattern 推断种类：
+// “function: X”前缀 -> function（前缀用 string_format 现算，兼容本地化），
+// “fresh food (non-spoiled)”标签 -> food，其余 -> item。
+static item_search_kind item_search_infer_kind( const std::string &pattern )
+{
+    if( pattern == _( "fresh food (non-spoiled)" ) ) {
+        return item_search_kind::food;
+    }
+    const std::string fn_prefix = string_format( _( "function: %s" ), std::string() );
+    if( !fn_prefix.empty() && pattern.rfind( fn_prefix, 0 ) == 0 ) {
+        return item_search_kind::function;
+    }
+    return item_search_kind::item;
+}
+
+// 旧版记录推断 query：function 去掉“function: ”前缀得到原始输入；
+// food 的匹配器固定、query 用不到，保持为空；其余（item）直接用 pattern。
+static std::string item_search_infer_query( const std::string &kind_key,
+                                            const std::string &pattern )
+{
+    if( kind_key == item_search_kind_key( item_search_kind::function ) ) {
+        const std::string fn_prefix = string_format( _( "function: %s" ), std::string() );
+        if( !fn_prefix.empty() && pattern.rfind( fn_prefix, 0 ) == 0 ) {
+            return pattern.substr( fn_prefix.size() );
+        }
+        return pattern;
+    }
+    if( kind_key == item_search_kind_key( item_search_kind::food ) ) {
+        return std::string();
+    }
+    return pattern;
+}
+
+static const std::string &item_search_dir()
+{
+    static const std::string dir = PATH_INFO::config_dir() + "item_search";
+    return dir;
+}
+
+static const std::string &item_search_history_path()
+{
+    static const std::string p = item_search_dir() + "/item_search_history.json";
+    return p;
+}
+
+// 仅对 ASCII 字母做小写（UTF-8 多字节字节 >= 0x80 不受影响），用于英文品质 id 的不区分大小写匹配
+static std::string ascii_lower( const std::string &s )
+{
+    std::string r = s;
+    for( char &c : r ) {
+        if( c >= 'A' && c <= 'Z' ) {
+            c = static_cast<char>( c - 'A' + 'a' );
+        }
+    }
+    return r;
+}
+
+// 对单个 item 调用 visit_items，matcher 命中的节点即记录（递归处理容器内物品）
+static void item_search_visit( item &it, const std::string &base_location,
+                               const tripoint_abs_ms &abs_pos,
+                               const std::function<bool( const item & )> &match,
+                               std::vector<item_search_hit> &hits )
+{
+    std::unordered_map<item *, item *> parent_of;
+    it.visit_items( [&]( item *node, item *parent ) {
+        parent_of[node] = parent;
+        if( node && match( *node ) ) {
+            // 由 node 沿 parent 链回溯，构造 容器 -> ... -> 物品 的路径
+            std::vector<std::string> chain;
+            for( item *cur = node; cur != nullptr; cur = parent_of[cur] ) {
+                chain.push_back( cur->display_name() );
+            }
+            std::reverse( chain.begin(), chain.end() );
+            // chain 末尾是被匹配的物品本身，其余为祖先容器
+            std::vector<std::string> cpath( chain.begin(), chain.end() - 1 );
+            hits.push_back( item_search_hit{ node->display_name(), node->typeId().str(),
+                                             abs_pos, base_location, cpath } );
+        }
+        return VisitResponse::NEXT;
+    } );
+}
+
+// 通配符匹配器：按 display_name 做大小写不敏感 glob 匹配（* 任意，? 单字符）
+static std::function<bool( const item & )> make_wildcard_matcher( const std::string &pattern )
+{
+    return [pattern]( const item &it ) {
+        return wildcard_match( it.display_name(), pattern );
+    };
+}
+
+// 食物匹配器：可食用（is_comestible）且未腐烂（!rotten，即货架寿命尚未耗尽）。
+// 注意：rotten() 才是“已腐败”的确切判定（get_relative_rot() > 1.0）；
+// 即将腐败(is_going_bad)但未到 rotten 的仍算“未腐败”，一并纳入。
+static std::function<bool( const item & )> make_food_matcher()
+{
+    return []( const item &it ) {
+        return it.is_comestible() && !it.rotten();
+    };
+}
+
+// 扫描已载入地图：地面/家具存储（i_at，已含放在家具上的物品）+ 载具货舱
+static void item_search_scan( const std::function<bool( const item & )> &match,
+                              std::vector<item_search_hit> &hits )
+{
+    map &here = get_map();
+    // 已载入地图的全部 z 层；未实际载入的 z 层 i_at 返回空，扫描无害
+    const int zmin = -OVERMAP_DEPTH;
+    const int zmax = OVERMAP_HEIGHT;
+
+    // 1) 地面 / 家具存储物品（同一份 i_at 已包含放在家具上的物品）
+    for( int z = zmin; z <= zmax; ++z ) {
+        for( const tripoint &p : here.points_on_zlevel( z ) ) {
+            map_stack items = here.i_at( p );
+            if( items.empty() ) {
+                continue;
+            }
+            const std::string base = here.has_furn( p )
+                                     ? string_format( _( "in furniture: %s" ), here.name( p ) )
+                                     : _( "on ground" );
+            const tripoint_abs_ms abs_pos = here.getglobal( p );
+            for( item &it : items ) {
+                item_search_visit( it, base, abs_pos, match, hits );
+            }
+        }
+    }
+
+    // 2) 载具货舱物品
+    VehicleList vehs = here.get_vehicles();
+    for( wrapped_vehicle &wv : vehs ) {
+        vehicle &veh = *wv.v;
+        const std::string vbase = string_format( _( "in vehicle: %s" ), veh.name );
+        for( const vpart_reference &vp : veh.get_all_parts_with_fakes() ) {
+            vehicle_stack vitems = veh.get_items( vp.part_index() );
+            if( vitems.empty() ) {
+                continue;
+            }
+            const tripoint_abs_ms abs_pos = here.getglobal( vp.pos() );
+            for( item &it : vitems ) {
+                item_search_visit( it, vbase, abs_pos, match, hits );
+            }
+        }
+    }
+}
+
+// 内存扫描：载具部件。与全存档版 debug_scan_entire_save_vehicle_parts 的匹配口径
+// 完全一致（中文部件名或英文 id 子串匹配，英文不区分大小写），只是数据来源不同。
+static void item_search_scan_vehicle_parts( const std::string &input,
+                                            std::vector<item_search_hit> &hits )
+{
+    const std::string needle = ascii_lower( input );
+    map &here = get_map();
+    for( wrapped_vehicle &wv : here.get_vehicles() ) {
+        vehicle &veh = *wv.v;
+        for( const vpart_reference &vp : veh.get_all_parts_with_fakes() ) {
+            const vpart_info &vpi = vp.info();
+            const std::string pname = vpi.name();
+            const std::string pid = vpi.get_id().str();
+            // 中文部件名或英文 id 任一命中即可
+            if( ascii_lower( pname ).find( needle ) == std::string::npos &&
+                ascii_lower( pid ).find( needle ) == std::string::npos ) {
+                continue;
+            }
+            item_search_hit hit;
+            hit.name = pname;
+            hit.type_id = pid;
+            hit.pos = here.getglobal( vp.pos() );
+            hit.location = string_format( _( "in vehicle: %s" ), veh.name );
+            hits.push_back( hit );
+        }
+    }
+}
+
+// 内存扫描：家具（所有已载入 z 层；未实际载入的 z 层返回空，扫描无害）。
+// 与全存档版 debug_scan_entire_save_furniture 的匹配口径一致。
+static void item_search_scan_furniture( const std::string &input,
+                                        std::vector<item_search_hit> &hits )
+{
+    const std::string needle = ascii_lower( input );
+    map &here = get_map();
+    const int zmin = -OVERMAP_DEPTH;
+    const int zmax = OVERMAP_HEIGHT;
+    for( int z = zmin; z <= zmax; ++z ) {
+        for( const tripoint &p : here.points_on_zlevel( z ) ) {
+            if( !here.has_furn( p ) ) {
+                continue;
+            }
+            const furn_id furn = here.furn( p );
+            const std::string fname = furn->name();
+            const std::string fid = furn->id.str();
+            // 中文名或英文 id 任一命中即可
+            if( ascii_lower( fname ).find( needle ) == std::string::npos &&
+                ascii_lower( fid ).find( needle ) == std::string::npos ) {
+                continue;
+            }
+            item_search_hit hit;
+            hit.name = fname;
+            hit.type_id = fid;
+            hit.pos = here.getglobal( p );
+            hit.location = _( "furniture" );
+            hits.push_back( hit );
+        }
+    }
+}
+
+// 由“功能 / 工具品质”子串匹配所有已加载品质，返回匹配到的品质 id 列表与
+// 显示名列表（逗号分隔，用于结果展示）。无任何品质命中时返回 nullopt。
+static std::optional<std::pair<std::vector<quality_id>, std::string>>
+item_search_match_qualities( const std::string &input )
+{
+    const std::string needle = ascii_lower( input );
+    std::vector<quality_id> ids;
+    std::string label;
+    for( const quality &q : all_loaded_qualities() ) {
+        const std::string name = q.name.translated();
+        const std::string id = q.id.str();
+        if( ascii_lower( name ).find( needle ) != std::string::npos ||
+            ascii_lower( id ).find( needle ) != std::string::npos ) {
+            ids.push_back( q.id );
+            if( !label.empty() ) {
+                label += ", ";
+            }
+            label += name;
+        }
+    }
+    if( ids.empty() ) {
+        return std::nullopt;
+    }
+    return std::make_pair( ids, label );
+}
+
+// 由品质 id 列表构造物品匹配器：物品（含容器内物品）提供任一品质即命中
+static std::function<bool( const item & )> item_search_quality_matcher(
+    const std::vector<quality_id> &ids )
+{
+    return [ids]( const item &it ) -> bool {
+        for( const quality_id &qid : ids ) {
+            if( it.get_quality( qid ) > 0 ) {
+                return true;
+            }
+        }
+        return false;
+    };
+}
+
+// 把 hits 以 uilist 呈现（封顶 1000 行，其余见 JSON 历史）
+static void item_search_show_results( const std::string &title, const std::string &header,
+                                      const std::vector<item_search_hit> &hits )
+{
+    uilist result_menu;
+    result_menu.title = title;
+    result_menu.text = header;
+    const size_t shown = std::min( hits.size(), static_cast<size_t>( 1000 ) );
+    for( size_t i = 0; i < shown; ++i ) {
+        const item_search_hit &h = hits[i];
+        std::string where = h.location;
+        if( !h.container_path.empty() ) {
+            std::string chain;
+            for( size_t k = 0; k < h.container_path.size(); ++k ) {
+                if( k > 0 ) {
+                    chain += " > ";
+                }
+                chain += h.container_path[k];
+            }
+            where += " > " + chain;
+        }
+        result_menu.addentry( -1, true, -1,
+                              string_format( "%s @ (%d,%d,%d) %s", h.name, h.pos.x(), h.pos.y(),
+                                             h.pos.z(), where ) );
+    }
+    if( hits.size() > shown ) {
+        result_menu.addentry( -1, true, -1,
+                              string_format( _( "... and %d more (see JSON history)" ),
+                                             hits.size() - shown ) );
+    }
+    if( hits.empty() ) {
+        result_menu.addentry( -1, true, -1, _( "(no matches)" ) );
+    }
+    result_menu.query();
+}
+
+// 读取历史缓存（文件不存在/损坏时返回空）
+static std::vector<item_search_record> item_search_load_history()
+{
+    std::vector<item_search_record> records;
+    const std::string &path = item_search_history_path();
+    // 首次运行历史文件尚不存在：read_from_file_optional 在文件缺失时静默返回 false，
+    // 不会像 read_from_file 那样抛 "opening file failed" 的 DEBUG
+    read_from_file_optional( path, [&]( std::istream &in ) {
+        try {
+            TextJsonIn jsin( in );
+            TextJsonObject jo = jsin.get_object();
+            if( !jo.has_member( "history" ) ) {
+                return;
+            }
+            TextJsonArray arr = jo.get_array( "history" );
+            while( arr.has_more() ) {
+                TextJsonObject entry = arr.next_object();
+                // 写入端额外附带了 "count"（= results.size()）作为冗余信息，读取端不需要；
+                // 若不显式允许，JsonObject 的 report_unvisited 会把未读的 "count" 当成
+                // "Invalid or misplaced field name" 报错。
+                entry.allow_omitted_members();
+                item_search_record rec;
+                rec.id = entry.get_int( "id", 0 );
+                rec.kind = entry.get_string( "kind", "" );
+                rec.pattern = entry.get_string( "pattern", "" );
+                rec.query = entry.get_string( "query", "" );
+                rec.world = entry.get_string( "world", "" );
+                rec.generated_turn = entry.get_int( "generated_turn", 0 );
+                // 旧版记录没有 kind/query 字段：按 pattern 推断，保证历史仍可重新搜索
+                if( rec.kind.empty() ) {
+                    rec.kind = item_search_kind_key( item_search_infer_kind( rec.pattern ) );
+                }
+                if( rec.query.empty() ) {
+                    rec.query = item_search_infer_query( rec.kind, rec.pattern );
+                }
+                if( entry.has_member( "results" ) ) {
+                    TextJsonArray res = entry.get_array( "results" );
+                    while( res.has_more() ) {
+                        TextJsonObject r = res.next_object();
+                        item_search_hit h;
+                        h.name = r.get_string( "name", "" );
+                        h.type_id = r.get_string( "type", "" );
+                        h.location = r.get_string( "location", "" );
+                        if( r.has_member( "container_path" ) ) {
+                            TextJsonArray cp = r.get_array( "container_path" );
+                            while( cp.has_more() ) {
+                                h.container_path.push_back( cp.next_string() );
+                            }
+                        }
+                        if( r.has_member( "position" ) ) {
+                            TextJsonObject pos = r.get_object( "position" );
+                            h.pos = tripoint_abs_ms( pos.get_int( "x", 0 ), pos.get_int( "y", 0 ),
+                                                     pos.get_int( "z", 0 ) );
+                        }
+                        rec.hits.push_back( h );
+                    }
+                }
+                records.push_back( rec );
+            }
+        } catch( const std::exception & ) {
+            records.clear();
+        }
+    } );
+    return records;
+}
+
+// 写入历史缓存（最多保留 10 条，最新在前）
+static void item_search_save_history( std::vector<item_search_record> records )
+{
+    const size_t MAX_HISTORY = 10;
+    if( records.size() > MAX_HISTORY ) {
+        records.resize( MAX_HISTORY );
+    }
+    assure_dir_exist( item_search_dir() );
+    const std::string &path = item_search_history_path();
+    write_to_file( path, [&]( std::ostream &out ) {
+        JsonOut jsout( out, true );
+        jsout.start_object();
+        jsout.member( "history" );
+        jsout.start_array();
+        for( const item_search_record &rec : records ) {
+            jsout.start_object();
+            jsout.member( "id", rec.id );
+            jsout.member( "kind", rec.kind );
+            jsout.member( "pattern", rec.pattern );
+            jsout.member( "query", rec.query );
+            jsout.member( "world", rec.world );
+            jsout.member( "generated_turn", rec.generated_turn );
+            jsout.member( "count", static_cast<int>( rec.hits.size() ) );
+            jsout.member( "results" );
+            jsout.start_array();
+            for( const item_search_hit &h : rec.hits ) {
+                jsout.start_object();
+                jsout.member( "name", h.name );
+                jsout.member( "type", h.type_id );
+                jsout.member( "location", h.location );
+                jsout.member( "position" );
+                jsout.start_object();
+                jsout.member( "x", h.pos.x() );
+                jsout.member( "y", h.pos.y() );
+                jsout.member( "z", h.pos.z() );
+                jsout.end_object();
+                jsout.member( "container_path" );
+                jsout.start_array();
+                for( const std::string &c : h.container_path ) {
+                    jsout.write( c );
+                }
+                jsout.end_array();
+                jsout.end_object();
+            }
+            jsout.end_array();
+            jsout.end_object();
+        }
+        jsout.end_array();
+        jsout.end_object();
+    }, "item_search_history" );
+}
+
+// 全存档扫描统计
+struct full_save_scan_stats {
+    int quads = 0;         // 参与扫描的 quad 文件数
+    long long submaps = 0; // 实际扫过的 submap 数
+};
+
+static void debug_search_save_items();
+static void debug_search_save_food();
+static void debug_search_save_by_quality();
+static void debug_search_vehicles_by_part();
+static void debug_search_furniture();
+static void debug_view_item_search_history( item_search_kind menu_kind );
+static void item_search_rerun_from_history( item_search_kind menu_kind );
+static void open_item_search_submenu( item_search_kind kind );
+// 全存档扫描核心：各自把命中填进 hits 并返回统计信息；
+// 返回 nullopt 表示玩家取消或无数据可扫（写历史与呈现由调用方负责）
+static std::optional<full_save_scan_stats> debug_scan_entire_save_core(
+    const std::function<bool( const item & )> &match,
+    const std::string &label,
+    std::vector<item_search_hit> &hits );
+static std::optional<full_save_scan_stats> debug_scan_entire_save_vehicle_parts(
+    const std::string &input, std::vector<item_search_hit> &hits );
+static std::optional<full_save_scan_stats> debug_scan_entire_save_furniture(
+    const std::string &input, std::vector<item_search_hit> &hits );
+
+// 搜索范围：仅已载入内存的地图（快）或整个存档的所有 submap（慢，带进度条）。
+// 所有搜索入口（物品/食物/品质/载具部件/家具）都先让玩家选范围，再走对应扫描路径。
+enum class item_search_scope {
+    memory,
+    entire_save
+};
+
+// 让玩家选择本次搜索的范围。取消（ESC）返回 nullopt。
+static std::optional<item_search_scope> item_search_pick_scope()
+{
+    uilist menu;
+    menu.title = _( "Search scope" );
+    menu.text = _( "In-memory: only the currently loaded map (fast).\nEntire save: every submap saved on disk, with a progress bar (slow)." );
+    menu.addentry( 0, true, 'm', _( "In-memory (loaded map, fast)" ) );
+    menu.addentry( 1, true, 'a', _( "Entire save (all submaps, slow)" ) );
+    menu.query();
+    switch( menu.ret ) {
+        case 0:
+            return item_search_scope::memory;
+        case 1:
+            return item_search_scope::entire_save;
+        default:
+            return std::nullopt;
+    }
+}
+
+// 把一次搜索的结果写入历史缓存（最多 10 条，最新在前）。失败时弹窗并返回 false。
+static bool item_search_history_append( item_search_kind kind, const std::string &pattern,
+                                        const std::string &query,
+                                        const std::vector<item_search_hit> &hits )
+{
+    std::vector<item_search_record> history = item_search_load_history();
+    int next_id = 0;
+    for( const item_search_record &r : history ) {
+        next_id = std::max( next_id, r.id );
+    }
+    item_search_record rec;
+    rec.id = next_id + 1;
+    rec.kind = item_search_kind_key( kind );
+    rec.pattern = pattern;
+    rec.query = query;
+    rec.world = get_avatar().get_save_id();
+    rec.generated_turn = to_turn<int>( calendar::turn );
+    rec.hits = hits;
+    history.insert( history.begin(), rec );
+    try {
+        item_search_save_history( history );
+    } catch( const std::exception &e ) {
+        popup( string_format( _( "Failed to write search cache: %s" ), e.what() ) );
+        return false;
+    }
+    return true;
+}
+
+// “历史搜索”重扫后调用：用新结果【原地刷新】指定 id 的历史记录
+// （更新命中快照 / 世界 / 回合，并移到最新），避免列表里堆重复项。返回是否成功。
+static bool item_search_history_refresh( int rec_id, const std::vector<item_search_hit> &hits )
+{
+    std::vector<item_search_record> history = item_search_load_history();
+    auto it = std::find_if( history.begin(), history.end(),
+    [rec_id]( const item_search_record & r ) {
+        return r.id == rec_id;
+    } );
+    if( it == history.end() ) {
+        return false;
+    }
+    item_search_record rec = *it;
+    rec.hits = hits;
+    rec.world = get_avatar().get_save_id();
+    rec.generated_turn = to_turn<int>( calendar::turn );
+    history.erase( it );
+    history.insert( history.begin(), rec );
+    try {
+        item_search_save_history( history );
+    } catch( const std::exception &e ) {
+        popup( string_format( _( "Failed to write search cache: %s" ), e.what() ) );
+        return false;
+    }
+    return true;
+}
+
+// 搜索收尾：写历史（refresh_id > 0 刷新旧记录，否则追加新记录）+ 呈现结果。
+// extra_info 可附带额外说明（如功能搜索匹配到的品质列表）。
+static void item_search_finish( item_search_kind kind,
+                                const std::string &pattern,
+                                const std::string &query,
+                                const std::vector<item_search_hit> &hits,
+                                int refresh_id,
+                                bool entire_save,
+                                const full_save_scan_stats *stats,
+                                const std::string &extra_info = std::string() )
+{
+    const bool saved = ( refresh_id > 0 )
+                       ? item_search_history_refresh( refresh_id, hits )
+                       : item_search_history_append( kind, pattern, query, hits );
+    const std::string scope_txt = entire_save ? _( "entire save" ) : _( "loaded map" );
+    std::string header = query.empty()
+                         ? string_format( _( "Found %d match(es) in the %s." ),
+                                          static_cast<int>( hits.size() ), scope_txt )
+                         : string_format( _( "Found %d match(es) for \"%s\" in the %s." ),
+                                          static_cast<int>( hits.size() ), pattern, scope_txt );
+    if( !extra_info.empty() ) {
+        header += "\n" + extra_info;
+    }
+    if( entire_save && stats ) {
+        header += string_format( _( " Scanned %lld submaps (%d quads)." ),
+                                 stats->submaps, stats->quads );
+    }
+    if( saved ) {
+        header += refresh_id > 0 ? _( " History record updated." )
+                  : _( " Saved to history (max 10)." );
+    }
+    item_search_show_results(
+        string_format( _( "%s search results (%s)" ),
+                       item_search_kind_label( kind ), scope_txt ),
+        header, hits );
+}
+
+// 第一层菜单：按搜索对象分四个类目（物品 / 载具组件 / 工具功能 / 家具）
+void open_item_search_menu()
+{
+    uilist menu;
+    menu.title = _( "Search the save" );
+    menu.text = _( "Choose what to search for." );
+    menu.addentry( 0, true, 'i', _( "Search ITEMS (by wildcard, or fresh food)" ) );
+    menu.addentry( 1, true, 'v', _( "Search VEHICLE components by name" ) );
+    menu.addentry( 2, true, 'q', _( "Search items by tool FUNCTION / quality" ) );
+    menu.addentry( 3, true, 'f', _( "Search FURNITURE by name" ) );
+    menu.query();
+    switch( menu.ret ) {
+        case 0:
+            open_item_search_submenu( item_search_kind::item );
+            break;
+        case 1:
+            open_item_search_submenu( item_search_kind::vehicle );
+            break;
+        case 2:
+            open_item_search_submenu( item_search_kind::function );
+            break;
+        case 3:
+            open_item_search_submenu( item_search_kind::furniture );
+            break;
+        default:
+            break;
+    }
+}
+
+// 第二层菜单的动作
+enum class item_search_action {
+    direct,    // 直接搜索
+    food,      // 搜新鲜食物（仅物品类目）
+    history,   // 历史搜索：选一条历史记录实时重扫，并更新历史记录文件
+    view       // 打开历史记录：回放当时缓存的命中快照
+};
+
+// 第二层菜单：直接搜索 / 历史搜索（重新搜索）/ 打开历史记录。
+// 物品类目额外带一个“搜新鲜食物”入口（属于直接搜索的一种）。
+static void open_item_search_submenu( item_search_kind kind )
+{
+    std::vector<std::pair<item_search_action, std::string>> entries;
+    if( kind == item_search_kind::item ) {
+        entries.push_back( { item_search_action::direct,
+                             _( "Direct search by wildcard (choose scope)" ) } );
+        entries.push_back( { item_search_action::food,
+                             _( "Search FRESH FOOD, non-spoiled (choose scope)" ) } );
+    } else {
+        entries.push_back( { item_search_action::direct,
+                             _( "Direct search (choose scope)" ) } );
+    }
+    entries.push_back( { item_search_action::history,
+                         _( "Re-search from history (live rescan, updates the history file)" ) } );
+    entries.push_back( { item_search_action::view,
+                         _( "Open history records (cached snapshot)" ) } );
+
+    uilist menu;
+    menu.title = string_format( _( "%s: choose an action" ), item_search_kind_label( kind ) );
+    static const char *const hotkeys = "drfo";
+    for( size_t i = 0; i < entries.size(); ++i ) {
+        menu.addentry( static_cast<int>( i ), true, hotkeys[i], entries[i].second );
+    }
+    menu.query();
+    if( menu.ret < 0 || static_cast<size_t>( menu.ret ) >= entries.size() ) {
+        return;
+    }
+    switch( entries[static_cast<size_t>( menu.ret )].first ) {
+        case item_search_action::direct:
+            if( kind == item_search_kind::item ) {
+                debug_search_save_items();
+            } else if( kind == item_search_kind::function ) {
+                debug_search_save_by_quality();
+            } else if( kind == item_search_kind::vehicle ) {
+                debug_search_vehicles_by_part();
+            } else {
+                debug_search_furniture();
+            }
+            break;
+        case item_search_action::food:
+            debug_search_save_food();
+            break;
+        case item_search_action::history:
+            item_search_rerun_from_history( kind );
+            break;
+        case item_search_action::view:
+            debug_view_item_search_history( kind );
+            break;
+    }
+}
+
+static void debug_search_save_items()
+{
+    // 1. 让玩家输入通配符模式（glob 风格：* 匹配任意，大小写不敏感）
+    std::string pattern = "*";
+    string_input_popup pattern_popup;
+    pattern_popup
+        .title( _( "Search items by wildcard (e.g. *rifle*, m4a1, *ammo*). * matches anything." ) )
+        .width( 60 )
+        .edit( pattern );
+    if( pattern_popup.canceled() ) {
+        return;
+    }
+    if( pattern.empty() ) {
+        popup( _( "Empty pattern, abort." ) );
+        return;
+    }
+
+    // 2. 选择搜索范围：仅内存（已载入地图，快）或全量存档（慢，带进度条）
+    std::optional<item_search_scope> scope = item_search_pick_scope();
+    if( !scope ) {
+        return;
+    }
+    const bool entire = ( *scope == item_search_scope::entire_save );
+
+    // 3. 扫描（内存：地面 / 家具存储 / 载具货舱；全存档：逐 submap 扫落盘数据）
+    std::vector<item_search_hit> hits;
+    std::optional<full_save_scan_stats> stats;
+    if( entire ) {
+        stats = debug_scan_entire_save_core( make_wildcard_matcher( pattern ), pattern, hits );
+        if( !stats ) {
+            return;
+        }
+    } else {
+        item_search_scan( make_wildcard_matcher( pattern ), hits );
+    }
+
+    // 4. 写历史缓存并在游戏内呈现本次结果
+    item_search_finish( item_search_kind::item, pattern, pattern, hits, 0, entire,
+                        stats ? &*stats : nullptr );
+}
+
+// 历史列表的种类过滤器：物品类目同时收录 wildcard 与 fresh food 两种记录
+//（食物是物品类目下的直接搜索模式，历史归在一起）；其余类目只收自己。
+static std::function<bool( item_search_kind )> item_search_kind_filter( item_search_kind menu_kind )
+{
+    return [menu_kind]( item_search_kind k ) {
+        if( menu_kind == item_search_kind::item ) {
+            return k == item_search_kind::item || k == item_search_kind::food;
+        }
+        return k == menu_kind;
+    };
+}
+
+// 从历史缓存列表里选一条记录，供“打开历史记录”和“历史搜索”两种模式复用。
+// accept 决定列表收录哪些种类；列表最新在前，取消/越界返回 nullopt。
+static std::optional<item_search_record> item_search_pick_from_history(
+    const std::function<bool( item_search_kind )> &accept, const std::string &label )
+{
+    std::vector<item_search_record> history = item_search_load_history();
+    std::vector<size_t> idx;
+    for( size_t i = 0; i < history.size(); ++i ) {
+        if( accept( item_search_kind_from_key( history[i].kind ) ) ) {
+            idx.push_back( i );
+        }
+    }
+    if( idx.empty() ) {
+        popup( string_format( _( "No saved %s search history yet. Run a search first." ), label ) );
+        return std::nullopt;
+    }
+    uilist menu;
+    menu.title = string_format( _( "%s search history (newest first)" ), label );
+    menu.text = string_format( _( "%d saved search(es), up to 10 kept." ), idx.size() );
+    for( size_t i = 0; i < idx.size(); ++i ) {
+        const item_search_record &r = history[idx[i]];
+        menu.addentry( static_cast<int>( i ), true, -1,
+                       string_format( "#%d  \"%s\"  -> %d hit(s)  @ turn %d  (%s)",
+                                      r.id, r.pattern, static_cast<int>( r.hits.size() ),
+                                      r.generated_turn, r.world ) );
+    }
+    menu.query();
+    const int sel = menu.ret;
+    if( sel < 0 || static_cast<size_t>( sel ) >= idx.size() ) {
+        return std::nullopt;
+    }
+    return history[idx[sel]];
+}
+
+// 打开历史记录：回放当时缓存的命中快照（不重新扫描）
+static void debug_view_item_search_history( item_search_kind menu_kind )
+{
+    std::optional<item_search_record> rec = item_search_pick_from_history(
+        item_search_kind_filter( menu_kind ), item_search_kind_label( menu_kind ) );
+    if( !rec ) {
+        return;
+    }
+    item_search_show_results(
+        string_format( _( "History #%d: \"%s\"" ), rec->id, rec->pattern ),
+        string_format( _( "%d hit(s) for \"%s\" (world %s, turn %d)" ),
+                       static_cast<int>( rec->hits.size() ), rec->pattern,
+                       rec->world, rec->generated_turn ),
+        rec->hits );
+}
+
+// 历史搜索：按记录种类重建匹配口径，选范围后实时重扫，并用新结果
+// 【原地刷新】该历史记录并移到最新（requirement 2#：更新历史记录文件）。
+static void item_search_rerun_from_history( item_search_kind menu_kind )
+{
+    std::optional<item_search_record> picked = item_search_pick_from_history(
+        item_search_kind_filter( menu_kind ), item_search_kind_label( menu_kind ) );
+    if( !picked ) {
+        return;
+    }
+    const item_search_record rec = *picked;
+    const item_search_kind kind = item_search_kind_from_key( rec.kind );
+
+    // 选择搜索范围：仅内存（已载入地图，快）或全量存档（慢，带进度条）
+    std::optional<item_search_scope> scope = item_search_pick_scope();
+    if( !scope ) {
+        return;
+    }
+    const bool entire = ( *scope == item_search_scope::entire_save );
+
+    std::vector<item_search_hit> hits;
+    std::optional<full_save_scan_stats> stats;
+    std::string extra_info;
+
+    switch( kind ) {
+        case item_search_kind::food: {
+            // 食物的匹配器固定，无需输入
+            if( entire ) {
+                stats = debug_scan_entire_save_core( make_food_matcher(), rec.pattern, hits );
+            } else {
+                item_search_scan( make_food_matcher(), hits );
+            }
+            break;
+        }
+        case item_search_kind::item: {
+            std::function<bool( const item & )> match = make_wildcard_matcher( rec.query );
+            if( entire ) {
+                stats = debug_scan_entire_save_core( match, rec.pattern, hits );
+            } else {
+                item_search_scan( match, hits );
+            }
+            break;
+        }
+        case item_search_kind::function: {
+            std::optional<std::pair<std::vector<quality_id>, std::string>> qm =
+                item_search_match_qualities( rec.query );
+            if( !qm ) {
+                popup( string_format(
+                           _( "No tool quality matches \"%s\" any more (mods changed?)." ),
+                           rec.query ) );
+                return;
+            }
+            extra_info = string_format( _( "Matched quality(ies): %s." ), qm->second );
+            std::function<bool( const item & )> match = item_search_quality_matcher( qm->first );
+            if( entire ) {
+                stats = debug_scan_entire_save_core( match, rec.pattern, hits );
+            } else {
+                item_search_scan( match, hits );
+            }
+            break;
+        }
+        case item_search_kind::vehicle: {
+            if( entire ) {
+                stats = debug_scan_entire_save_vehicle_parts( rec.query, hits );
+            } else {
+                item_search_scan_vehicle_parts( rec.query, hits );
+            }
+            break;
+        }
+        case item_search_kind::furniture: {
+            if( entire ) {
+                stats = debug_scan_entire_save_furniture( rec.query, hits );
+            } else {
+                item_search_scan_furniture( rec.query, hits );
+            }
+            break;
+        }
+    }
+    if( entire && !stats ) {
+        // 玩家取消或无数据可扫
+        return;
+    }
+    item_search_finish( kind, rec.pattern, rec.query, hits, rec.id, entire,
+                        stats ? &*stats : nullptr, extra_info );
+}
+
+// vehicle::sm_pos 标注了 NOLINT(cata-serialize)——不随存档保存，而 mapbuffer 从磁盘
+// 单独加载 submap（unserialize_submaps -> add_submap）时也不会修复它，只有正规地图
+// 加载路径 map::loadn（map.cpp "Always fix submap coordinates"）才会把 sm_pos 设为
+// 当前 grid。因此全存档扫描时每辆车的 sm_pos 都是默认的 (0,0,0)，
+// global_part_pos3() = sm_to_ms_copy(sm_pos) + pos + precalc[0] 会退化成
+// pos + precalc[0]——所有命中都挤在地图原点附近（看起来就像"相对于载具的坐标"）。
+// submap::vehicles 只登记【锚点子图】的车（mapgen.cpp add_vehicle：
+// place_on_submap = get_submap_at_grid(sm_pos)），所以遍历某个 submap 时，把它的车的
+// sm_pos 临时设为该 submap 的绝对坐标即可让 global_part_pos3() 返回正确的绝对坐标。
+// 用 RAII guard 在离开作用域时恢复原值，避免污染 MAPBUFFER 里的缓存对象。
+struct scoped_veh_sm_pos {
+    tripoint *target;
+    tripoint old;
+    scoped_veh_sm_pos( tripoint *t, const tripoint_abs_sm &sm_abs )
+        : target( t ), old( *t ) {
+        *target = tripoint( sm_abs.x(), sm_abs.y(), sm_abs.z() );
+    }
+    ~scoped_veh_sm_pos() {
+        *target = old;
+    }
+};
+
+// 全存档扫描核心（物品 / 载具部件 / 家具共用）：枚举所有已落盘的 submap quad 文件
+// （maps/<seg>/<ox>.<oy>.<oz>.map），逐块加载并对每个 submap 调用 per_submap 回调，
+// 带节流进度条，并支持以玩家为中心限定最大搜索范围（0 = 扫全存档，慢可以等）。
+// 为避免整存档扫描时内存无限增长，定期释放已扫描的离载 submap。
+// per_submap 回调签名: ( submap &sm, const tripoint &topleft, const tripoint_abs_sm &sm_abs )，
+// topleft 为该 submap 左上角的绝对地图方块坐标（含 z），sm_abs 为该 submap 的绝对坐标
+// （载具扫描需要它来临时修复 vehicle::sm_pos，见 scoped_veh_sm_pos）。
+// hits（可为 nullptr）仅用于进度条显示命中数。
+// 返回统计信息；范围输入取消 / 无数据可扫等前置失败时返回 nullopt。
+static std::optional<full_save_scan_stats> full_save_scan_submaps(
+    const std::string &title,
+    const std::vector<item_search_hit> *hits,
+    const std::function<void( submap &, const tripoint &, const tripoint_abs_sm & )> &per_submap )
+{
+    // 1. 让玩家输入最大搜索范围（以玩家为中心的 overmap 数；0 = 扫全存档）
+    std::string range_str = "0";
+    string_input_popup range_popup;
+    range_popup
+        .title( _( "Max search radius in overmap cells, centered on you.\n0 = scan the entire save (may be slow)." ) )
+        .width( 50 )
+        .edit( range_str );
+    if( range_popup.canceled() ) {
+        return std::nullopt;
+    }
+    int max_range_om = 0;
+    try {
+        max_range_om = std::max( 0, std::stoi( range_str ) );
+    } catch( const std::exception & ) {
+        max_range_om = 0;
+    }
+
+    // 2. 枚举存档里所有 submap quad 文件
+    const cata_path maps_dir = PATH_INFO::world_base_save_path_path() / "maps";
+    std::vector<cata_path> quad_files = get_files_from_path( ".map", maps_dir, true, false );
+    if( quad_files.empty() ) {
+        popup( _( "No saved map data found for this world." ) );
+        return std::nullopt;
+    }
+
+    // 玩家当前所在 overmap 坐标（用于范围过滤）
+    const tripoint_abs_ms player_abs( get_map().getabs( get_avatar().pos() ) );
+    const tripoint_abs_om player_om = project_to<coords::om>( player_abs );
+
+    // 3. 解析每个 quad 文件名，按范围过滤，统计真正要扫的总数
+    //    一个 quad 文件名为 "<ox>.<oy>.<oz>.map"，覆盖 omt 格 (ox,oy,oz) 的 2x2 = 4 个 submap
+    struct quad_entry {
+        int ox, oy, oz;
+    };
+    std::vector<quad_entry> quads;
+    quads.reserve( quad_files.size() );
+    for( const cata_path &qp : quad_files ) {
+        const std::string stem = qp.get_unrelative_path().stem().generic_string();
+        int ox = 0, oy = 0, oz = 0;
+        if( std::sscanf( stem.c_str(), "%d.%d.%d", &ox, &oy, &oz ) != 3 ) {
+            continue;
+        }
+        if( max_range_om > 0 ) {
+            const int qom_x = ox / OMAPX;
+            const int qom_y = oy / OMAPX;
+            if( std::abs( qom_x - player_om.x() ) > max_range_om ||
+                std::abs( qom_y - player_om.y() ) > max_range_om ) {
+                continue;
+            }
+        }
+        quads.push_back( { ox, oy, oz } );
+    }
+
+    if( quads.empty() ) {
+        popup( _( "No map data within the chosen search range." ) );
+        return std::nullopt;
+    }
+
+    // 4. 逐 quad 加载并扫描，带节流进度条
+    full_save_scan_stats stats;
+    const size_t total = quads.size();
+    size_t done = 0;
+    {
+        static_popup popup;
+        std::chrono::steady_clock::time_point last_update = std::chrono::steady_clock::now();
+        static constexpr std::chrono::milliseconds update_interval( 200 );
+
+        for( const quad_entry &q : quads ) {
+            for( int sx = 0; sx < 2; ++sx ) {
+                for( int sy = 0; sy < 2; ++sy ) {
+                    const tripoint_abs_sm smc( 2 * q.ox + sx, 2 * q.oy + sy, q.oz );
+                    submap *sm = MAPBUFFER.lookup_submap( smc );
+                    if( sm == nullptr ) {
+                        continue;
+                    }
+                    // 该 submap 左上角的绝对地图方块坐标（含 z）
+                    const tripoint tl = sm_to_ms_copy( tripoint( smc.x(), smc.y(), smc.z() ) );
+                    per_submap( *sm, tl, smc );
+                    ++stats.submaps;
+                }
+            }
+
+            ++done;
+            const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+            if( last_update + update_interval < now ) {
+                if( hits ) {
+                    popup.message( "%s  [%d/%d quads, %lld submaps, %d hits]",
+                                   title.c_str(), static_cast<int>( done ), static_cast<int>( total ),
+                                   stats.submaps, static_cast<int>( hits->size() ) );
+                } else {
+                    popup.message( "%s  [%d/%d quads, %lld submaps]",
+                                   title.c_str(), static_cast<int>( done ), static_cast<int>( total ),
+                                   stats.submaps );
+                }
+                ui_manager::redraw();
+                refresh_display();
+                inp_mngr.pump_events();
+                last_update = now;
+            }
+            // 周期性释放已扫描的离载 submap，避免整存档扫描时内存无限增长
+            if( ( done & 0x1FF ) == 0 ) {
+                MAPBUFFER.clear_outside_reality_bubble();
+            }
+        }
+    } // static_popup 在此析构，进度条自动消失
+
+    stats.quads = static_cast<int>( total );
+    return stats;
+}
+
+// 物品向全存档扫描（通配符 / 食物 / 功能品质 等匹配器通用）：
+// 复用 full_save_scan_submaps 逐块加载，扫描地面/家具物品 + 载具货舱。
+// match 决定哪些物品算命中，label 仅用于进度条标题。hits 为输出参数，
+// 返回 nullopt 表示玩家取消或无数据可扫；写历史与呈现由调用方负责。
+static std::optional<full_save_scan_stats> debug_scan_entire_save_core(
+    const std::function<bool( const item & )> &match,
+    const std::string &label,
+    std::vector<item_search_hit> &hits )
+{
+    return full_save_scan_submaps(
+               string_format( _( "Scanning save: %s" ), label ), &hits,
+    [&]( submap &sm, const tripoint &tl, const tripoint_abs_sm &sm_abs ) {
+        // 地面 / 家具存储物品
+        for( int tx = 0; tx < SEEX; ++tx ) {
+            for( int ty = 0; ty < SEEY; ++ty ) {
+                const point tile( tx, ty );
+                const tripoint_abs_ms abs_ms( tl.x + tx, tl.y + ty, tl.z );
+                const furn_id fid = sm.get_furn( tile );
+                const std::string base = fid
+                                         ? string_format( _( "in furniture: %s" ), fid->name() )
+                                         : _( "on ground" );
+                const cata::colony<item> &stack = sm.get_items( tile );
+                for( item &it : stack ) {
+                    item_search_visit( it, base, abs_ms, match, hits );
+                }
+            }
+        }
+        // 载具货舱物品
+        for( std::unique_ptr<vehicle> &veh : sm.vehicles ) {
+            if( !veh ) {
+                continue;
+            }
+            // 从磁盘加载的 submap 里 sm_pos 未恢复，临时修复后才能拿到正确的绝对坐标
+            const scoped_veh_sm_pos fix_sm_pos( &veh->sm_pos, sm_abs );
+            const std::string vbase = string_format( _( "in vehicle: %s" ), veh->name );
+            for( const vpart_reference &vp : veh->get_all_parts_with_fakes() ) {
+                vehicle_stack vitems = veh->get_items( vp.part_index() );
+                if( vitems.empty() ) {
+                    continue;
+                }
+                const tripoint gp = veh->global_part_pos3( vp.part_index() );
+                const tripoint_abs_ms vabs( gp.x, gp.y, gp.z );
+                for( item &it : vitems ) {
+                    item_search_visit( it, vbase, vabs, match, hits );
+                }
+            }
+        }
+    } );
+}
+
+// 全存档扫描载具部件：逐 submap 遍历 sm.vehicles 的部件名/id 子串匹配
+// （英文 id 不区分大小写），命中即记录部件名、id、所属载具与坐标。
+// 与内存版 item_search_scan_vehicle_parts 的匹配口径完全一致，只是扫描范围不同。
+// hits 为输出参数，返回 nullopt 表示取消/无数据；写历史与呈现由调用方负责。
+static std::optional<full_save_scan_stats> debug_scan_entire_save_vehicle_parts(
+    const std::string &input, std::vector<item_search_hit> &hits )
+{
+    const std::string needle = ascii_lower( input );
+    return full_save_scan_submaps(
+               string_format( _( "Scanning save: vehicle parts matching \"%s\"" ), input ), &hits,
+    [&]( submap &sm, const tripoint &, const tripoint_abs_sm &sm_abs ) {
+        for( std::unique_ptr<vehicle> &veh : sm.vehicles ) {
+            if( !veh ) {
+                continue;
+            }
+            // 从磁盘加载的 submap 里 sm_pos 未恢复（默认 (0,0,0)），不修复的话
+            // global_part_pos3() 会把所有部件都算到地图原点附近。submap::vehicles
+            // 只登记锚点子图的车，所以临时把 sm_pos 设为本 submap 的绝对坐标即正确。
+            const scoped_veh_sm_pos fix_sm_pos( &veh->sm_pos, sm_abs );
+            for( const vpart_reference &vp : veh->get_all_parts_with_fakes() ) {
+                const vpart_info &vpi = vp.info();
+                const std::string pname = vpi.name();
+                const std::string pid = vpi.get_id().str();
+                // 中文部件名或英文 id 任一命中即可
+                if( ascii_lower( pname ).find( needle ) == std::string::npos &&
+                    ascii_lower( pid ).find( needle ) == std::string::npos ) {
+                    continue;
+                }
+                item_search_hit hit;
+                hit.name = pname;
+                hit.type_id = pid;
+                const tripoint gp = veh->global_part_pos3( vp.part_index() );
+                hit.pos = tripoint_abs_ms( gp.x, gp.y, gp.z );
+                hit.location = string_format( _( "in vehicle: %s" ), veh->name );
+                hits.push_back( hit );
+            }
+        }
+    } );
+}
+
+// 全存档扫描家具：逐 submap 遍历所有 tile 的 furn_id，对家具中文名与英文 id
+// 做子串匹配（英文不区分大小写）。与内存版 item_search_scan_furniture 的匹配口径一致，
+// 只是扫描范围不同。hits 为输出参数，返回 nullopt 表示取消/无数据；
+// 写历史与呈现由调用方负责。
+static std::optional<full_save_scan_stats> debug_scan_entire_save_furniture(
+    const std::string &input, std::vector<item_search_hit> &hits )
+{
+    const std::string needle = ascii_lower( input );
+    return full_save_scan_submaps(
+               string_format( _( "Scanning save: furniture matching \"%s\"" ), input ), &hits,
+    [&]( submap &sm, const tripoint &tl, const tripoint_abs_sm & ) {
+        for( int tx = 0; tx < SEEX; ++tx ) {
+            for( int ty = 0; ty < SEEY; ++ty ) {
+                const point tile( tx, ty );
+                const furn_id fid = sm.get_furn( tile );
+                if( !fid ) {
+                    continue;
+                }
+                const std::string fname = fid->name();
+                const std::string fidstr = fid->id.str();
+                // 中文名或英文 id 任一命中即可
+                if( ascii_lower( fname ).find( needle ) == std::string::npos &&
+                    ascii_lower( fidstr ).find( needle ) == std::string::npos ) {
+                    continue;
+                }
+                item_search_hit hit;
+                hit.name = fname;
+                hit.type_id = fidstr;
+                hit.pos = tripoint_abs_ms( tl.x + tx, tl.y + ty, tl.z );
+                hit.location = _( "furniture" );
+                hits.push_back( hit );
+            }
+        }
+    } );
+}
+
+// g：搜索「新鲜食物（未腐败）」。先让玩家选搜索范围：仅内存（已载入地图，
+// 复用 item_search_scan + make_food_matcher()，轻量）或全量存档（逐 submap 扫落盘数据，
+// 走 debug_scan_entire_save_core）。无需输入模式。
+static void debug_search_save_food()
+{
+    // 1. 选择搜索范围：仅内存（已载入地图，快）或全量存档（慢，带进度条）
+    std::optional<item_search_scope> scope = item_search_pick_scope();
+    if( !scope ) {
+        return;
+    }
+    const bool entire = ( *scope == item_search_scope::entire_save );
+    const std::string label = _( "fresh food (non-spoiled)" );
+
+    // 2. 扫描（内存：地面 / 家具存储 / 载具货舱；全存档：逐 submap 扫落盘数据），
+    //    命中判定为“可食用且未腐败”
+    std::vector<item_search_hit> hits;
+    std::optional<full_save_scan_stats> stats;
+    if( entire ) {
+        stats = debug_scan_entire_save_core( make_food_matcher(), label, hits );
+        if( !stats ) {
+            return;
+        }
+    } else {
+        item_search_scan( make_food_matcher(), hits );
+    }
+
+    // 3. 写历史缓存并在游戏内呈现本次结果
+    item_search_finish( item_search_kind::food, label, std::string(), hits, 0, entire,
+                        stats ? &*stats : nullptr );
+}
+
+// 按"功能 / 工具品质"搜索物品。例如输入"金属锯切"或"精工金属锯切"
+// 或英文 id（SAW_M / SAW_M_FINE）甚至部分串（"锯" 会同时匹配木材/金属/精工金属锯切），
+// 对所有品质名做子串匹配（英文 id 不区分大小写），然后把提供这些品质的物品列出来。
+// 先让玩家选搜索范围：仅内存（已载入地图的地面 / 家具存储 / 载具货舱，轻量）
+// 或全量存档（逐 submap 扫落盘数据，走 debug_scan_entire_save_core）。
+static void debug_search_save_by_quality()
+{
+    // 1. 让玩家输入功能/品质子串
+    std::string input = "";
+    string_input_popup qpopup;
+    qpopup
+        .title( _( "Search items by tool FUNCTION / quality.\nExamples: 金属锯切, 精工金属锯切, 木材锯切, SAW_M, saw (substring match on quality name/id)." ) )
+        .width( 70 )
+        .edit( input );
+    if( qpopup.canceled() ) {
+        return;
+    }
+    if( input.empty() ) {
+        popup( _( "Empty input, abort." ) );
+        return;
+    }
+
+    // 2. 在所有已加载的工具品质里做子串匹配
+    std::optional<std::pair<std::vector<quality_id>, std::string>> qm =
+        item_search_match_qualities( input );
+    if( !qm ) {
+        popup( string_format( _( "No tool quality matches \"%s\". Try e.g. 金属锯切 / SAW_M / 锯." ),
+                              input ) );
+        return;
+    }
+    const std::string pattern = string_format( _( "function: %s" ), input );
+    const std::string extra_info = string_format( _( "Matched quality(ies): %s." ), qm->second );
+
+    // 3. 构造命中判定：物品（或容器内物品）提供任一匹配品质即命中
+    std::function<bool( const item & )> match = item_search_quality_matcher( qm->first );
+
+    // 4. 选择搜索范围：仅内存（已载入地图，快）或全量存档（慢，带进度条）
+    std::optional<item_search_scope> scope = item_search_pick_scope();
+    if( !scope ) {
+        return;
+    }
+    const bool entire = ( *scope == item_search_scope::entire_save );
+
+    // 5. 扫描（内存：地面 / 家具存储 / 载具货舱；全存档：逐 submap 扫落盘数据）
+    std::vector<item_search_hit> hits;
+    std::optional<full_save_scan_stats> stats;
+    if( entire ) {
+        stats = debug_scan_entire_save_core( match, pattern, hits );
+        if( !stats ) {
+            return;
+        }
+    } else {
+        item_search_scan( match, hits );
+    }
+
+    // 6. 写历史缓存并在游戏内呈现本次结果
+    item_search_finish( item_search_kind::function, pattern, input, hits, 0, entire,
+                        stats ? &*stats : nullptr, extra_info );
+}
+
+// 按"载具组件（车辆部件）"名搜索载具。
+// 输入组件名子串（如 车轮 / wheel / 引擎），对所有载具部件的中文部件名与英文 id 做子串匹配
+// （英文 id 不区分大小写），命中即列出该部件所属载具名、部件名与坐标。
+// 先让玩家选搜索范围：仅内存（已载入地图，轻量）或全量存档（逐 submap 扫落盘数据）。
+// 两种范围都写入历史缓存，之后可从"历史搜索"重扫（requirement 1#）。
+static void debug_search_vehicles_by_part()
+{
+    // 1. 让玩家输入组件名子串
+    std::string input = "";
+    string_input_popup vpopup;
+    vpopup
+        .title( _( "Search VEHICLES by COMPONENT (vehicle part) name.\nExamples: 车轮, 引擎, wheel, engine (substring match on part name/id)." ) )
+        .width( 70 )
+        .edit( input );
+    if( vpopup.canceled() ) {
+        return;
+    }
+    if( input.empty() ) {
+        popup( _( "Empty input, abort." ) );
+        return;
+    }
+
+    // 2. 选择搜索范围：仅内存（已载入地图，快）或全量存档（慢，带进度条）
+    std::optional<item_search_scope> scope = item_search_pick_scope();
+    if( !scope ) {
+        return;
+    }
+    const bool entire = ( *scope == item_search_scope::entire_save );
+
+    // 3. 扫描（内存：已载入地图里的所有载具及其部件；全存档：逐 submap 扫落盘数据）
+    std::vector<item_search_hit> hits;
+    std::optional<full_save_scan_stats> stats;
+    if( entire ) {
+        stats = debug_scan_entire_save_vehicle_parts( input, hits );
+        if( !stats ) {
+            return;
+        }
+    } else {
+        item_search_scan_vehicle_parts( input, hits );
+    }
+
+    // 4. 写历史缓存并在游戏内呈现本次结果
+    item_search_finish( item_search_kind::vehicle, input, input, hits, 0, entire,
+                        stats ? &*stats : nullptr );
+}
+
+// e：按家具名搜索（如 电冰箱 / 电脑 / 划船机 / fridge / computer）。
+// 先让玩家选搜索范围：仅内存（已载入地图的地面家具，所有已载入 z 层，轻量）
+// 或全量存档（逐 submap 扫落盘数据）。两种范围都对家具中文名与英文 id
+// 做子串匹配（英文不区分大小写），且都写入历史缓存（requirement 1#）。
+static void debug_search_furniture()
+{
+    // 1. 让玩家输入家具名子串
+    std::string input = "";
+    string_input_popup fpopup;
+    fpopup
+        .title( _( "Search FURNITURE by name.\nExamples: 电冰箱, 电脑, 划船机, fridge, computer (substring match on furniture name/id)." ) )
+        .width( 70 )
+        .edit( input );
+    if( fpopup.canceled() ) {
+        return;
+    }
+    if( input.empty() ) {
+        popup( _( "Empty input, abort." ) );
+        return;
+    }
+
+    // 2. 选择搜索范围：仅内存（已载入地图，快）或全量存档（慢，带进度条）
+    std::optional<item_search_scope> scope = item_search_pick_scope();
+    if( !scope ) {
+        return;
+    }
+    const bool entire = ( *scope == item_search_scope::entire_save );
+
+    // 3. 扫描（内存：已载入地图的全部 z 层；全存档：逐 submap 扫落盘数据）
+    std::vector<item_search_hit> hits;
+    std::optional<full_save_scan_stats> stats;
+    if( entire ) {
+        stats = debug_scan_entire_save_furniture( input, hits );
+        if( !stats ) {
+            return;
+        }
+    } else {
+        item_search_scan_furniture( input, hits );
+    }
+
+    // 4. 写历史缓存并在游戏内呈现本次结果
+    item_search_finish( item_search_kind::furniture, input, input, hits, 0, entire,
+                        stats ? &*stats : nullptr );
+}
+
+// ——— 冷库样例（调试教学用）———
+// 一键生成一座“开箱即用”的分体式空调冷库，方便在新建存档里直接看清楚正确结构：
+// 混凝土墙围出的 3×3 密闭房间 + 装在南墙上的分体式空调（制冷侧朝屋内、废热排到墙外走道）
+// + 墙内布线 + 大蓄电池（相邻自动并网、已充满）+ 几份食物用来观察冻结。
+//
+// 布局（相对所选左上角，5 格宽 × 6 格高，z 层不变）：
+//
+//        x=0 1 2 3 4
+//   y=0   # # # # #
+//   y=1   # . . . #
+//   y=2   # . . . #     # 混凝土墙   . 地板
+//   y=3   # . . . #     A 分体式空调（装在墙格上，制冷侧朝北=屋内，废热朝南=走道）
+//   y=4   # W A D #     W 墙内布线   D 木门（关着即密封）
+//   y=5   . B . . .     B 大蓄电池（走道里，与布线相邻自动并网）
+//
+// 之所以把空调放在“墙体格”上、冷热两侧各留一格可通行：冷气场只会被地形/家具挡住，
+// 载具（包括车门）挡不住，所以真正起作用的隔断必须是这一格墙。
+static void debug_spawn_cold_storage_sample()
+{
+    map &here = get_map();
+
+    static const ter_str_id t_concrete_wall( "t_concrete_wall" );
+    static const ter_str_id t_floor( "t_floor" );
+    static const ter_str_id t_door_c( "t_door_c" );
+    static const furn_str_id f_null( "f_null" );
+    static const itype_id itype_battery( "battery" );
+    static const itype_id it_meat( "meat" );
+    static const itype_id it_apple( "apple" );
+    static const itype_id it_bread( "bread" );
+    static const itype_id it_thermometer( "thermometer" );
+    static const vpart_id vpart_sample_ac( "ap_split_air_conditioner" );
+    static const vpart_id vpart_sample_wiring( "ap_wall_wiring" );
+    static const vpart_id vpart_sample_battery( "ap_battery_large" );
+
+    popup( _( "选择冷库样例的【左上角】位置（样例占 5 格宽 × 6 格高，保持当前 z 层）。\n"
+              "范围内的地形与家具会被覆盖，地面物品保留。" ) );
+    const std::optional<tripoint> chosen = g->look_around();
+    if( !chosen ) {
+        return;
+    }
+    const tripoint origin = *chosen;
+    const auto at = [&origin]( int dx, int dy ) {
+        return origin + tripoint( dx, dy, 0 );
+    };
+
+    // 1. 铺地形：x0..4 × y0..4 是房间与墙，y=5 是墙外走道
+    for( int dy = 0; dy <= 5; dy++ ) {
+        for( int dx = 0; dx <= 4; dx++ ) {
+            const tripoint p = at( dx, dy );
+            here.furn_set( p, f_null );
+            const bool is_wall = dy <= 4 && ( dx == 0 || dx == 4 || dy == 0 || dy == 4 );
+            here.ter_set( p, is_wall ? t_concrete_wall : t_floor );
+        }
+    }
+    here.ter_set( at( 3, 4 ), t_door_c );
+
+    // 2. 装空调：墙体格 (2,4)，制冷侧朝北（屋内 2,3），废热朝南（走道 2,5）。
+    //    place_appliance 会自动与四邻的家电/布线建立电网连接。
+    place_appliance( at( 2, 4 ), vpart_sample_ac, std::nullopt, 270_degrees );
+
+    // 3. 预置为【冷冻】模式并开机。模式号存在部件物品的 appliance_mode 变量里，
+    //    与 JSON 里 appliance_modes 的顺序一致：0=舒适 1=冷藏 2=冷冻。
+    if( const optional_vpart_position vp = here.veh_at( at( 2, 4 ) ) ) {
+        vehicle &veh = vp->vehicle();
+        vehicle_part &pt = veh.part( static_cast<int>( vp->part_index() ) );
+        pt.get_base().set_var( "appliance_mode", 2 );
+        pt.enabled = true;
+    }
+
+    // 4. 墙内布线 + 大蓄电池：布线贴墙 (1,4)，电池在走道 (1,5)，相邻即自动并网。
+    //    电池格不要放在 (2,5)——那是空调排废热的一格，也别堵住门口 (3,5)。
+    place_appliance( at( 1, 4 ), vpart_sample_wiring );
+    place_appliance( at( 1, 5 ), vpart_sample_battery );
+    if( const optional_vpart_position vp = here.veh_at( at( 1, 5 ) ) ) {
+        vehicle_part &pt = vp->vehicle().part( static_cast<int>( vp->part_index() ) );
+        // 直接按容量充满（qty < 0 = 满）。不能用 vehicle::fuel_capacity()：
+        // 空电池的 ammo_current() 还不是 "battery"，那边会算出 0，充进去等于没充。
+        pt.ammo_set( itype_battery, -1 );
+    }
+
+    // 5. 屋内放几份食物和温度计，方便观察降温/冻结
+    here.add_item_or_charges( at( 1, 1 ), item( it_meat ) );
+    here.add_item_or_charges( at( 2, 1 ), item( it_meat ) );
+    here.add_item_or_charges( at( 3, 1 ), item( it_apple ) );
+    here.add_item_or_charges( at( 3, 2 ), item( it_bread ) );
+    here.add_item_or_charges( at( 3, 3 ), item( it_thermometer ) );
+
+    here.invalidate_map_cache( origin.z );
+    add_msg( m_good, _( "冷库样例已生成。" ) );
+
+    popup( _( "冷库样例已生成。\n\n"
+              "· 3×3 房间被混凝土墙和木门封住。关着门冷气出不去，打开门冷气就会漏出去——可以试试。\n"
+              "· 南墙上的青色 A 是分体式空调：制冷侧朝屋内，废热排在墙外走道，中间隔着一格真正的墙。\n"
+              "· 墙上 W 是墙内布线，走道里的 B 是大蓄电池（100 MJ），已接好线并充满。\n"
+              "· 空调已开机并设为【冷冻】模式（500 W），几回合内屋内就会起冷雾。\n"
+              "· 对着空调按 e 打开家电菜单可开关；按 M 换模式（必须先关机）。\n"
+              "· 屋内放了肉、苹果、面包和温度计，几个小时后再看看有没有结冰。\n\n"
+              "提示：地面层的房间不算“室内”，温度基线随天气走；挖到地下室则恒温 6 ℃，冻得更狠。" ) );
+}
+
 void debug()
 {
     bool debug_menu_has_hotkey = hotkey_for_action( ACTION_DEBUG,
@@ -3165,10 +4630,11 @@ void debug()
             }
             break;
         case debug_menu_index::QUICKLOAD:
-            if( query_yn(
-                    _( "Quickload without saving?  This may cause issues such as duplicated or missing items and vehicles!" ) ) ) {
-                g->quickload();
-            }
+            // 确认框已经移到 game::quickload() 内部，这里不要再问一次。
+            g->quickload();
+            break;
+        case debug_menu_index::SPAWN_COLD_ROOM_SAMPLE:
+            debug_spawn_cold_storage_sample();
             break;
         case debug_menu_index::EXPORT_OVERMAP_SPECIAL: {
             // 1. 让玩家选择两个点作为范围

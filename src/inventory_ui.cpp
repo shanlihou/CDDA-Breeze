@@ -3330,17 +3330,30 @@ bool inventory_pick_selector::wield_highlighted()
     }
 
     const std::string item_name = target->display_name();
-    item new_item = *target;
+    item to_wield = *target;
 
     contents_change_handler handler;
     handler.unseal_pocket_containing( target );
-    if( u.wield( new_item ) ) {
-        target.remove_item();
+    // Remove the original while its container is still alive.  wield() calls
+    // unwield(), which destroys the wielded container object and every item
+    // inside it; removing afterwards invalidates this item_location (DEBUG at
+    // item_location.cpp:1003) and duplicates the item.  Passing a value copy
+    // also makes the identity-based weapon->has_item() guard in
+    // avatar::wield() a no-op, so wielding straight out of a held bag works.
+    // Ordering mirrors game::wield( item_location ) in game.cpp.  u is a
+    // Character&, so avatar's wield( item&, int ) overload is not available;
+    // move cost stays on the existing Character::wield( item& ) path.
+    target.remove_item();
+
+    if( u.wield( to_wield ) ) {
         handler.handle_by( u );
         refresh_after_use( next_item );
         return true;
     }
 
+    // wield() can still fail (e.g. the unwield dispose menu was cancelled).
+    // Put the detached copy back so it is never lost.
+    u.i_add( to_wield, true, nullptr, nullptr, true, false );
     handler.handle_by( u );
     refresh_after_use( item_location::nowhere );
     popup_getkey( _( "无法手持%s。" ), item_name );
@@ -3363,17 +3376,21 @@ bool inventory_pick_selector::wear_highlighted()
 
     const std::string item_name = target->display_name();
     const item_location next_item = get_item_to_highlight_after_use( get_active_column(), target );
-    item new_item = *target;
+    item to_wear = *target;
 
     contents_change_handler handler;
     handler.unseal_pocket_containing( target );
-    if( u.wear_item( new_item ) ) {
-        target.remove_item();
+    // Same ordering as wield_highlighted(): detach the original before the
+    // equip call, which may restack pockets and invalidate this item_location.
+    target.remove_item();
+
+    if( u.wear_item( to_wear ) ) {
         handler.handle_by( u );
         refresh_after_use( next_item );
         return true;
     }
 
+    u.i_add( to_wear, true, nullptr, nullptr, true, false );
     handler.handle_by( u );
     refresh_after_use( item_location::nowhere );
     popup_getkey( _( "无法穿戴%s。" ), item_name );

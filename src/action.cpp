@@ -377,6 +377,8 @@ std::string action_ident( action_id act )
             return "toggle_show_creature_view_line";
         case ACTION_TOGGLE_AUTO_FORAGING:
             return "toggle_auto_foraging";
+        case ACTION_TOGGLE_AUTO_CONSUME:
+            return "toggle_auto_consume";
         case ACTION_TOGGLE_AUTO_PICKUP:
             return "toggle_auto_pickup";
         case ACTION_DISPLAY_ISO_WALLS:
@@ -417,8 +419,12 @@ std::string action_ident( action_id act )
             return "null";
         case actionCreateWorldBackup:
             return "备份当前世界";
+        case ACTION_WebDAV云存档:
+            return "WebDAV 云存档";
         case ACTION_数据检索:
             return "数据检索";
+        case ACTION_存档搜索:
+            return "存档搜索";
         case ACTION_管理扩展按键:
             return "管理扩展按键";
         case ACTION_网络功能:
@@ -503,6 +509,7 @@ bool can_action_change_worldstate( const action_id act )
         case ACTION_TOGGLE_AUTO_MINING:
         case ACTION_TOGGLE_SHOW_CREATURE_VIEW_LINE:
         case ACTION_TOGGLE_AUTO_FORAGING:
+        case ACTION_TOGGLE_AUTO_CONSUME:
             return false;
         default:
             return true;
@@ -873,13 +880,11 @@ action_id handle_action_menu()
             REGISTER_CATEGORY( _( "Craft" ) );
             REGISTER_CATEGORY( _( "Info" ) );
             REGISTER_CATEGORY( _( "Misc" ) );
-            if( hotkey_for_action( ACTION_QUICKSAVE, /*maximum_modifier_count=*/1 ).has_value() ) {
-                REGISTER_ACTION( ACTION_QUICKSAVE );
-            }
+            // 快速保存/读取无条件显示在动作菜单里：手机端主要靠这个菜单触发，
+            // 不能因为玩家删掉了默认键位就让入口消失。
+            REGISTER_ACTION( ACTION_QUICKSAVE );
             REGISTER_ACTION( ACTION_SAVE );
-            if( hotkey_for_action( ACTION_QUICKLOAD, /*maximum_modifier_count=*/1 ).has_value() ) {
-                REGISTER_ACTION( ACTION_QUICKLOAD );
-            }
+            REGISTER_ACTION( ACTION_QUICKLOAD );
             if( hotkey_for_action( ACTION_SUICIDE, /*maximum_modifier_count=*/1 ).has_value() ) {
                 REGISTER_ACTION( ACTION_SUICIDE );
             }
@@ -1001,6 +1006,7 @@ action_id handle_action_menu()
             REGISTER_ACTION( ACTION_TOGGLE_AUTO_PULP_BUTCHER );
             REGISTER_ACTION( ACTION_TOGGLE_AUTO_MINING );
             REGISTER_ACTION( ACTION_TOGGLE_AUTO_FORAGING );
+            REGISTER_ACTION( ACTION_TOGGLE_AUTO_CONSUME );
             REGISTER_ACTION(ACTION_TOGGLE_SHOW_CREATURE_VIEW_LINE);
         } else if( category == _( "Craft" ) ) {
             REGISTER_ACTION( ACTION_CRAFT );
@@ -1085,6 +1091,7 @@ action_id handle_main_menu()
 
 
     REGISTER_ACTION(ACTION_数据检索);
+    REGISTER_ACTION(ACTION_存档搜索);
 
     REGISTER_ACTION( ACTION_HELP );
 
@@ -1103,8 +1110,13 @@ action_id handle_main_menu()
     REGISTER_ACTION( ACTION_WORLD_MODS );
     REGISTER_ACTION( ACTION_ACTIONMENU );
     REGISTER_ACTION( ACTION_QUICKSAVE );
+    // 当前角色还没有存档点时把「快速读档」置灰，避免玩家点了才被告知读不了
+    entries.emplace_back( ACTION_QUICKLOAD, g->has_quickload_save(),
+                          hotkey_for_action( ACTION_QUICKLOAD, /*maximum_modifier_count=*/1 ),
+                          ctxt.get_action_name( action_ident( ACTION_QUICKLOAD ) ) );
     // 标记 添加当前世界的选项
     REGISTER_ACTION( actionCreateWorldBackup );
+    REGISTER_ACTION( ACTION_WebDAV云存档 );
     REGISTER_ACTION(ACTION_SAVE);
     REGISTER_ACTION( ACTION_DEBUG );
     //REGISTER_ACTION(ACTION_网络功能);

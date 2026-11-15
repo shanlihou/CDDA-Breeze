@@ -218,9 +218,11 @@ class game
         bool is_core_data_loaded() const;
 
         /**
-         *  Check if mods can be successfully loaded
-         *  @param opts check specific mods (or all if unspecified)
-         *  @return whether all mods were successfully loaded
+         *  Check if mods can be successfully loaded.  Called by the --check-mods
+         *  command line argument, which is used by CI to validate the game data.
+         *  @param opts check specific mods.  An empty list checks all loadable mods,
+         *              the sentinel id "__core__" checks the core data only.
+         *  @return whether all requested data was loaded and finalized successfully
          */
         bool check_mod_data( const std::vector<mod_id> &opts, loading_ui &ui );
 
@@ -833,7 +835,7 @@ class game
         void exam_appliance( vehicle &veh, const point &cp = point_zero );
 
         /** open vehicle interaction screen */
-        void exam_vehicle( vehicle &veh, const point &cp = point_zero );
+        void exam_vehicle( vehicle &veh, const point &cp = point_zero, int deck = 0 );
 
         // Forcefully close a door at p.
         // The function checks for creatures/items/vehicles at that point and
@@ -1035,6 +1037,8 @@ class game
     public:
         void quicksave();        // Saves the game without quitting
         void quickload();        // Loads the previously saved game if it exists
+        // 当前角色是否已有可供快速读取的存档点，菜单据此决定按钮是否可用
+        bool has_quickload_save() const;
         void disp_NPCs();        // Currently for debug use.  Lists global NPCs.
 
         void list_missions();       // Listed current, completed and failed missions (mission_ui.cpp)

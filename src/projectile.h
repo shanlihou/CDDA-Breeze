@@ -27,6 +27,8 @@ struct projectile {
         // Damage dealt by a single shot.
         damage_instance shot_impact;
         float critical_multiplier = 0.0f;
+        // 玩家用弓弩射出或投出的这一击：命中判定在弹道结算时按优势/劣势投两次
+        bool advantage_roll = false;
 
         std::set<std::string> proj_effects;
 
@@ -73,7 +75,8 @@ struct dealt_projectile_attack {
 };
 
 void apply_ammo_effects( const Creature *source, const tripoint &p,
-                         const std::set<std::string> &effects );
+                         const std::set<std::string> &effects,
+                         const dealt_projectile_attack *attack = nullptr );
 int max_aoe_size( const std::set<std::string> &tags );
 
 void multi_projectile_hit_message( Creature *critter, int hit_count, int damage_taken,
