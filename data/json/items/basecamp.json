@@ -2,6 +2,7 @@
   {
     "id": "fake_char_kiln",
     "//": "The stationary object needs a larger capacity than the portable base object",
+    "//2": "kiln_full converts the whole batch by volume, so one firing can yield far more than 2000 charges ( e.g. 2700 ). 50000 charges = 250 L of charcoal, the largest kiln's output.",
     "type": "TOOL",
     "copy-from": "fake_item",
     "name": { "str": "basecamp kiln" },
@@ -9,7 +10,7 @@
     "sub": "char_kiln",
     "extend": { "flags": [ "ALLOWS_REMOTE_USE" ] },
     "ammo": [ "charcoal" ],
-    "pocket_data": [ { "pocket_type": "MAGAZINE", "rigid": true, "ammo_restriction": { "charcoal": 2000 } } ]
+    "pocket_data": [ { "pocket_type": "MAGAZINE", "rigid": true, "ammo_restriction": { "charcoal": 50000 } } ]
   },
   {
     "id": "fake_char_smoker",

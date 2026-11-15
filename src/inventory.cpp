@@ -520,6 +520,15 @@ void inventory::form_from_map( map &m, std::vector<tripoint> pts, const Characte
                     amount = count_charges_in_list( ammo, m.i_at( p ) );
                 }
                 item furn_ammo( ammo_id, calendar::turn, amount );
+                // The pseudo tool's MAGAZINE pocket has a fixed ammo_restriction, but the tile
+                // can legitimately hold more charges than that ( a charcoal kiln converts its
+                // whole batch by volume in kiln_full ).  Clamp to the pocket capacity instead of
+                // making item::put_in fail with a debugmsg.  The excess charges are still added
+                // to this inventory as normal map items by the loop below.
+                const int pocket_capacity = furn_item->ammo_capacity( furn_ammo.ammo_type() );
+                if( pocket_capacity > 0 ) {
+                    furn_ammo.charges = std::min( amount, pocket_capacity );
+                }
                 furn_item->put_in( furn_ammo, item_pocket::pocket_type::MAGAZINE );
             }
         }
