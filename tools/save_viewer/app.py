@@ -2956,8 +2956,8 @@ class MainWindow(QMainWindow):
         split = QSplitter(Qt.Vertical)
         self.tblBuildings = make_table(
             ["营地", "建筑 / 扩建", "类型 id", "方向", "坐标", "已完成项",
-             "施工中项", "完成率", "下一步可建"],
-            [120, 320, 220, 90, 130, 95, 95, 110, 120])
+             "施工中项", "完成率", "下一步可建", "未显示"],
+            [120, 300, 200, 80, 120, 90, 90, 95, 105, 90])
         self.tblBuildings.setMaximumHeight(190)
         self.tblBuildings.itemSelectionChanged.connect(self._on_building_selected)
         split.addWidget(self.tblBuildings)
@@ -3006,6 +3006,75 @@ class MainWindow(QMainWindow):
             [280, 280, 110, 150, 120])
         v3.addWidget(self.tblSupplies)
         self.buildSubTabs.addTab(p3, "投放点物资")
+        # 未显示的建设项：为什么没进游戏列表 + 缺什么前置 + 怎么解锁
+        p4 = QWidget()
+        v4 = QVBoxLayout(p4)
+        v4.setContentsMargins(6, 8, 6, 6)
+        bar4 = QHBoxLayout()
+        bar4.addWidget(label("搜索:"))
+        self.lockedSearch = QLineEdit()
+        self.lockedSearch.setPlaceholderText("建筑名 / 配方 ID / 前置 token")
+        self.lockedSearch.textChanged.connect(self._apply_locked_filter)
+        bar4.addWidget(self.lockedSearch, 1)
+        self.lockedOnlyMissing = QCheckBox("只看前置未满足")
+        self.lockedOnlyMissing.setChecked(True)
+        self.lockedOnlyMissing.stateChanged.connect(self._apply_locked_filter)
+        bar4.addWidget(self.lockedOnlyMissing)
+        self.lockedCount = label("")
+        bar4.addWidget(self.lockedCount)
+        v4.addLayout(bar4)
+        sp4 = QSplitter(Qt.Vertical)
+        self.tblLockedBuilds = make_table(
+            ["未显示的建筑", "配方 ID", "不显示原因", "当前缺失的前置条件",
+             "需要先建（第一步）", "最短步数", "建成后提供"],
+            [230, 230, 125, 290, 250, 90, 230])
+        self.tblLockedBuilds.itemSelectionChanged.connect(self._show_locked_detail)
+        sp4.addWidget(self.tblLockedBuilds)
+        self.lockedDetail = QTextBrowser()
+        self.lockedDetail.setMinimumHeight(150)
+        sp4.addWidget(self.lockedDetail)
+        sp4.setSizes([300, 210])
+        v4.addWidget(sp4)
+        self.buildSubTabs.addTab(p4, "未显示的建设项")
+        # 物品评分：全品类按营地库存打分排序
+        p5 = QWidget()
+        v5 = QVBoxLayout(p5)
+        v5.setContentsMargins(6, 8, 6, 6)
+        bar5 = QHBoxLayout()
+        bar5.addWidget(label("品类:"))
+        self.scoreCat = QComboBox()
+        self.scoreCat.addItem("全部")
+        self.scoreCat.currentIndexChanged.connect(self._apply_score_filter)
+        bar5.addWidget(self.scoreCat)
+        bar5.addWidget(label("评级:"))
+        self.scoreGrade = QComboBox()
+        for g in ("全部", "S", "A", "B", "C", "D"):
+            self.scoreGrade.addItem(g)
+        self.scoreGrade.currentIndexChanged.connect(self._apply_score_filter)
+        bar5.addWidget(self.scoreGrade)
+        bar5.addWidget(label("搜索:"))
+        self.scoreSearch = QLineEdit()
+        self.scoreSearch.setPlaceholderText("物品名 / id / 属性关键字")
+        self.scoreSearch.textChanged.connect(self._apply_score_filter)
+        bar5.addWidget(self.scoreSearch, 1)
+        self.scoreCount = label("")
+        bar5.addWidget(self.scoreCount)
+        btnRescore = QPushButton("重新扫描")
+        btnRescore.clicked.connect(self._rescore_items)
+        bar5.addWidget(btnRescore)
+        v5.addLayout(bar5)
+        sp5 = QSplitter(Qt.Vertical)
+        self.tblScore = make_table(
+            ["#", "品类", "物品名称", "评分", "评级", "数量", "来源", "关键属性", "状态扣分", "物品 ID"],
+            [40, 82, 220, 60, 48, 55, 55, 380, 78, 180])
+        self.tblScore.itemSelectionChanged.connect(self._show_score_detail)
+        sp5.addWidget(self.tblScore)
+        self.scoreDetail = QTextBrowser()
+        self.scoreDetail.setMinimumHeight(110)
+        sp5.addWidget(self.scoreDetail)
+        sp5.setSizes([330, 150])
+        v5.addWidget(sp5)
+        self.buildSubTabs.addTab(p5, "物品评分")
         split.addWidget(self.buildSubTabs)
         split.setSizes([190, 500])
         v.addWidget(split, 1)
@@ -3023,6 +3092,8 @@ class MainWindow(QMainWindow):
         details = camp["details"] if camp else {"expansions": []}
         exps = details["expansions"]
         next_total = sum(e["next_count"] for e in exps)
+        locked_total = sum(e.get("locked_count", 0) for e in exps)
+        locked_missing = sum(e.get("locked_missing_count", 0) for e in exps)
         cards = [
             ("营地粮仓", fmt((d["followers"] or {}).get("food_supply")) + " kcal",
              "faction food_supply，分发食物会折算易腐系数", "orange"),
@@ -3030,6 +3101,8 @@ class MainWindow(QMainWindow):
              "半径 20 格 / %d 个物品格 / %d 个 map 文件" %
              (supplies["cells"], len(supplies["files"])), "blue"),
             ("已建建筑", fmt(len(exps)), "下一步可建 %s 项" % fmt(next_total), "accent"),
+            ("未显示的建设项", fmt(locked_total),
+             "其中 %s 项因前置未满足" % fmt(locked_missing), "purple"),
         ]
         for i, (t, val, note, c) in enumerate(cards):
             self.buildCards.addWidget(card(t, val, note, c), 0, i)
@@ -3037,8 +3110,10 @@ class MainWindow(QMainWindow):
         self.buildInfo.setText(
             "<span style='color:#8993a3;font-size:9pt'>"
             "「下一步可建」按 <code>src/basecamp.cpp:301 available_upgrades()</code> 复刻："
-            "跳过已完成、前置未满足、被已有建筑排除的蓝图配方。"
-            "游戏数据：%s 条蓝图 / %s 条任务定义（%s）。"
+            "跳过已完成(:311)、前置未满足(:326)、被已有建筑排除(:347)的蓝图配方；"
+            "材料/工具不足(:354)只是标灰，<b>不是不显示</b>。"
+            "「未显示的建设项」页把被整条跳过的配方全列出来，并标出缺哪些前置、"
+            "要先建什么才能让它出现。游戏数据：%s 条蓝图 / %s 条任务定义（%s）。"
             "工期/材料为空的分阶段配方由营地任务结算，属正常。</span>" %
             (fmt(gd["blueprints"]), fmt(gd["missions"]),
              html_escape(gd["generated"] or "未加载")))
@@ -3064,6 +3139,8 @@ class MainWindow(QMainWindow):
             put(t, i, 7, "%s%%" % fmt(e["pct"]),
                 fg="green" if e["pct"] >= 100 else "orange")
             put(t, i, 8, e["next_count"])
+            put(t, i, 9, e.get("locked_count", 0),
+                fg="purple" if e.get("locked_count") else None)
         fill_finish(t, sortable=False)
 
         # 投放点物资（营地级，与选中建筑无关）
@@ -3084,6 +3161,136 @@ class MainWindow(QMainWindow):
         target = max(range(len(rows)), key=lambda i: rows[i]["total"], default=0)
         t.setCurrentCell(target, 0)
         self._on_building_selected()
+
+        # 物品评分（营地级）
+        self._render_score()
+
+    def _render_score(self):
+        """营地物品评分表：数据来自 save_model.score_camp_items。"""
+        if not self.data or not getattr(self, "scoreCat", None):
+            return
+        try:
+            score = M.score_camp_items(self.world)
+        except Exception as exc:
+            self.scoreDetail.setHtml("<span style='color:%s'>评分失败: %s</span>" %
+                                     (C["red"], html_escape(str(exc))))
+            return
+        self._score_data = score
+        if not score.get("ok"):
+            self.scoreDetail.setHtml("<span style='color:%s'>%s</span>" %
+                                     (C["orange"],
+                                      html_escape("；".join(score.get("errors") or ["无评分数据"]))))
+            return
+
+        # 更新品类下拉（保留当前选择）
+        cur = self.scoreCat.currentText()
+        self.scoreCat.blockSignals(True)
+        self.scoreCat.clear()
+        self.scoreCat.addItem("全部")
+        for c in score.get("categories") or []:
+            self.scoreCat.addItem(c["name"])
+        idx = self.scoreCat.findText(cur)
+        self.scoreCat.setCurrentIndex(idx if idx >= 0 else 0)
+        self.scoreCat.blockSignals(False)
+
+        t = self.tblScore
+        t.setSortingEnabled(False)
+        items = score.get("items") or []
+        t.setRowCount(len(items))
+        for i, r in enumerate(items):
+            gcolor = {"S": "green", "A": "accent", "B": "blue",
+                      "C": "orange", "D": "dim"}.get(r["grade"])
+            put(t, i, 0, i + 1, fg="dim")
+            put(t, i, 1, r["category"], fg="blue")
+            put(t, i, 2, L(r["name_en"]), user=r)
+            it = put(t, i, 3, r["final"], fg=gcolor, bold=True)
+            it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            put(t, i, 4, r["grade"], fg=gcolor, bold=True, raw=True,
+                align=Qt.AlignHCenter | Qt.AlignVCenter)
+            put(t, i, 5, r["qty"], align=Qt.AlignRight | Qt.AlignVCenter)
+            put(t, i, 6, r["where"], fg="dim")
+            put(t, i, 7, r["detail"], tip=r["detail"])
+            put(t, i, 8, ("-%s" % r["penalty"]) if r["penalty"] else "—",
+                fg="red" if r["penalty"] else None)
+            put(t, i, 9, r["id"], raw=True, fg="dim")
+        fill_finish(t, sortable=False)
+        if t.rowCount():
+            t.setCurrentCell(0, 0)
+        self._apply_score_filter()
+
+    def _apply_score_filter(self):
+        """按品类 / 评级 / 关键字过滤评分表。"""
+        if not getattr(self, "tblScore", None):
+            return
+        cat = self.scoreCat.currentText() if hasattr(self, "scoreCat") else "全部"
+        grade = self.scoreGrade.currentText() if hasattr(self, "scoreGrade") else "全部"
+        q = (self.scoreSearch.text() or "").strip().lower() if hasattr(self, "scoreSearch") else ""
+        t = self.tblScore
+        shown = 0
+        for r in range(t.rowCount()):
+            a = t.item(r, 1)   # 品类
+            g = t.item(r, 4)   # 评级
+            name = t.item(r, 2)
+            iid = t.item(r, 9)
+            detail = t.item(r, 7)
+            ok = True
+            if cat != "全部" and a and a.text() != cat:
+                ok = False
+            if ok and grade != "全部" and g and g.text() != grade:
+                ok = False
+            if ok and q:
+                text = " ".join((x.text() if x else "") for x in
+                                (name, iid, detail)).lower()
+                ok = q in text
+            t.setRowHidden(r, not ok)
+            shown += int(ok)
+        if hasattr(self, "scoreCount"):
+            self.scoreCount.setText("显示 %d / %d" % (shown, t.rowCount()))
+
+    def _show_score_detail(self):
+        t = getattr(self, "tblScore", None)
+        if not t or t.currentRow() < 0:
+            return
+        it = t.item(t.currentRow(), 2)
+        r = it.data(Qt.UserRole) if it else None
+        if not r:
+            return
+        scores = r.get("scores") or {}
+        dims = "".join(
+            "<span style='color:%s'>%s</span> %d　" %
+            (("green" if v >= 70 else "orange" if v >= 45 else "red"), k, v)
+            for k, v in scores.items())
+        rows = [
+            ("物品", "%s（%s）" % (html_escape(L(r["name_en"])), r["id"])),
+            ("品类 / 类型", "%s / %s" % (html_escape(r["category"]), r["type"])),
+            ("总分 / 评级", "<b style='color:%s'>%s / %s</b>" %
+             (("green" if r["final"] >= 70 else "orange" if r["final"] >= 45 else "red"),
+              r["final"], r["grade"])),
+            ("评分维度", dims),
+            ("关键属性", html_escape(r["detail"])),
+            ("库存", "%d 件 / %d 格 / 充能 %d / 来源 %s" %
+             (r["qty"], r["cells"], r["charges"],
+              html_escape(r.get("where") or "—"))),
+            ("状态扣分", ("-%s（故障: %s）" %
+                       (r["penalty"], ", ".join(r["faults"]))) if r["penalty"] else "无"),
+        ]
+        body = "".join("<div style='margin-bottom:5px'><span style='color:%s'>%s：</span>%s</div>" %
+                       (C["dim"], k, v) for k, v in rows)
+        note = ("<div style='color:%s;font-size:9pt;margin-top:8px'>"
+                "评分为自定义加权模型，用于营地库存横向对比；"
+                "各品类维度不同，跨品类分数仅作参考。枪械伤害含弹药属性、"
+                "射程/散布/后坐力为枪械与弹药之和；状态扣分来自存档实例里的故障与脏污。</div>" %
+                C["dim"])
+        self.scoreDetail.setHtml(body + note)
+
+    def _rescore_items(self):
+        """强制重新扫描地图并刷新评分。"""
+        try:
+            M.score_camp_items(self.world, refresh=True)
+            self._render_score()
+            self.status.showMessage("物品评分已重新扫描")
+        except Exception as exc:
+            QMessageBox.warning(self, "评分失败", str(exc))
 
     def _on_building_selected(self):
         t = self.tblBuildings
@@ -3132,6 +3339,7 @@ class MainWindow(QMainWindow):
         if e["next_upgrades"]:
             tn.setCurrentCell(0, 0)
         self._show_next_build_detail()
+        self._render_locked_for(e)
 
     def _show_next_build_detail(self):
         t = self.tblNextBuilds
@@ -3159,6 +3367,203 @@ class MainWindow(QMainWindow):
             + "<div style='color:#8993a3;font-size:9pt;margin-top:6px'>"
               "材料栏为配方原始 components；游戏内「可建」标记还取决于营地 crafting inventory，"
               "请以游戏内营地菜单为准。</div>")
+
+    # ------------------------------------------------------- 未显示的建设项
+
+    def _render_locked_for(self, e):
+        """按当前选中的扩建区，列出所有被 available_upgrades() 整条跳过的配方。"""
+        self.lockedExp = e
+        rows = e.get("locked_upgrades") or []
+        t = self.tblLockedBuilds
+        t.setSortingEnabled(False)
+        t.setRowCount(len(rows))
+        for i, u in enumerate(rows):
+            miss = "；".join("%s %d/%d" % (m["label"], m["have"], m["need"])
+                            for m in u["missing"]) or "—"
+            first = []
+            if u["steps"]:
+                s = u["steps"][0]
+                first = [x["name"] for x in s["items"][:3]]
+                if s["total"] > 3:
+                    first.append("等 %d 项" % s["total"])
+            step_txt = "、".join(first) if first else "—"
+            plab = u.get("provides_label") or {}
+            prov = "、".join("%s×%s" % (plab.get(k) or L(k), v)
+                            for k, v in (u["provides"] or {}).items()) or "—"
+            tint = {"前置未满足": "orange", "被已有建筑排除": "purple",
+                    "已完成": "dim"}.get(u["reason"])
+            put(t, i, 0, u["name"],
+                fg="accent" if u["reason"] == "前置未满足" else None, user=u)
+            put(t, i, 1, u["id"], raw=True)
+            put(t, i, 2, u["reason"], fg=tint)
+            put(t, i, 3, miss,
+                tip="；".join("%s（%s）" % (m["label"], m["token"])
+                             for m in u["missing"]) or None)
+            put(t, i, 4, step_txt)
+            put(t, i, 5, u["min_steps"] if u["min_steps"] else "—")
+            put(t, i, 6, prov)
+        fill_finish(t, sortable=True)
+        if t.rowCount():
+            t.setCurrentCell(0, 0)
+        self._apply_locked_filter()
+
+    def _apply_locked_filter(self):
+        q = (self.lockedSearch.text() or "").strip().lower()
+        only_missing = self.lockedOnlyMissing.isChecked()
+        t = self.tblLockedBuilds
+        shown, first_visible = 0, -1
+        for r in range(t.rowCount()):
+            a, b, c = t.item(r, 0), t.item(r, 1), t.item(r, 2)
+            u = a.data(Qt.UserRole) if a else None
+            text = " ".join(x.text() for x in (a, b, c) if x).lower()
+            if u:
+                text += " " + " ".join(
+                    m["token"] + " " + m["label"]
+                    for m in u["missing"]).lower()
+                text += " " + str(u.get("name_raw") or "").lower()
+            ok = (not q or q in text) and (
+                not only_missing or (u and u["reason"] == "前置未满足"))
+            t.setRowHidden(r, not ok)
+            if ok:
+                shown += 1
+                if first_visible < 0:
+                    first_visible = r
+        self.lockedCount.setText("显示 %d / %d" % (shown, t.rowCount()))
+        cur = t.currentRow()
+        if cur < 0 or cur >= t.rowCount() or t.isRowHidden(cur):
+            if first_visible >= 0:
+                t.setCurrentCell(first_visible, 0)   # 触发详情刷新
+            else:
+                self.lockedDetail.setHtml(
+                    "<span style='color:#8993a3'>没有符合条件的条目。"
+                    "可清空搜索词，或取消「只看前置未满足」。</span>")
+        else:
+            self._show_locked_detail()
+
+    def _show_locked_detail(self):
+        t = self.tblLockedBuilds
+        row = t.currentRow()
+        it = t.item(row, 0) if row >= 0 else None
+        u = it.data(Qt.UserRole) if it else None
+        if not u or (row >= 0 and t.isRowHidden(row)):
+            self.lockedDetail.setHtml(
+                "<span style='color:#8993a3'>点击左侧条目查看：为什么没显示、"
+                "缺哪些前置、以及要先建什么。</span>")
+            return
+        esc = html_escape
+        tint = {"前置未满足": "orange", "被已有建筑排除": "purple",
+                "已完成": "dim"}.get(u["reason"])
+        head = ("<h4 style='color:#4ec9b0;margin:0 0 5px'>%s "
+                "<span style='color:#8993a3;font-size:9pt'>%s / %s</span></h4>") % (
+                    esc(u["name"]), esc(u.get("name_raw") or ""), esc(u["id"]))
+        why = {
+            "前置未满足": (
+                "src/basecamp.cpp:315-328",
+                "<b>blueprint_requires</b> 里有 token 数量不够，"
+                "<code>available_upgrades()</code> 直接 <code>continue</code>，"
+                "这条配方<b>根本不会生成列表项</b>。注意：材料/工具不足走的是 :354 的 "
+                "<code>can_make_with_inventory()</code>，只会把条目染灰 —— "
+                "「不显示」和「灰色」是两套机制，不是一回事。"),
+            "被已有建筑排除": (
+                "src/basecamp.cpp:331-349",
+                "<b>blueprint_excludes</b> 命中了已有的 provides，"
+                "<code>should_display=false</code>，整条不显示。通常是同格互斥材质"
+                "或已选定的分支：建了其中一个变体后，其余变体会永久消失。"),
+            "已完成": (
+                "src/basecamp.cpp:311-313",
+                "该配方的 result 已经在 expansions[].provides 里，游戏判定已建成，"
+                "不会重复列出。「工坊选址」这类勘察配方也走这条分支。"),
+        }.get(u["reason"], ("", ""))
+        parts = [head,
+                 html_line([("不显示原因", esc(u["reason"]), tint),
+                            ("最短解锁步数",
+                             str(u["min_steps"]) if u["min_steps"] else "—", None),
+                            ("工期", esc(u["time"] or "—"), None),
+                            ("施工中", "是" if u["in_progress"] else "否",
+                             "orange" if u["in_progress"] else None)]),
+                 "<div style='color:#c6cfdb;margin:6px 0 2px'>%s</div>" % why[1],
+                 "<div style='color:#8993a3;font-size:9pt'>源码：%s</div>" % esc(why[0])]
+
+        if u["missing"]:
+            parts.append("<h5 style='color:#e8a54b;margin:10px 0 4px'>"
+                         "当前缺失的前置条件（%d）</h5>" % len(u["missing"]))
+            for m in u["missing"]:
+                alias = ("　<span style='color:#8993a3'>标记 id：%s</span>" %
+                         esc(m["token"]) if m["label"] != m["token"] else "")
+                parts.append(
+                    "<div style='margin:5px 0'><b style='color:#e8a54b'>%s</b>%s"
+                    "　<span style='color:#8993a3'>需要 %d / 当前 %d</span></div>" %
+                    (esc(m["label"]), alias, m["need"], m["have"]))
+                if m["providers"]:
+                    for p in m["providers"][:6]:
+                        if p["buildable_now"]:
+                            tag, col = "现在就能建 ✔", C["green"]
+                        elif p["level"]:
+                            tag, col = "第 %d 步可建" % p["level"], C["blue"]
+                        else:
+                            tag, col = "需先补其它前置", C["dim"]
+                        mnow = p.get("missing_now_label") or p.get("missing_now") or []
+                        more = ("（还缺 %s）" % "、".join(mnow[:3])
+                                ) if mnow else ""
+                        parts.append(
+                            "<div style='margin-left:16px;color:#c6cfdb'>→ %s "
+                            "<span style='color:#8993a3;font-size:9pt'>%s</span> "
+                            "<span style='color:%s'>%s</span>%s</div>" %
+                            (esc(p["name"]), esc(p["id"]), col, tag, esc(more)))
+                    if m["provider_total"] > 6:
+                        parts.append("<div style='margin-left:16px;color:#8993a3'>"
+                                     "…还有 %d 个可提供该标记的建筑</div>" %
+                                     (m["provider_total"] - 6))
+                else:
+                    parts.append(
+                        "<div style='margin-left:16px;color:#f26b6b'>"
+                        "没有建筑能提供该标记：%s</div>" % esc(m["source"]))
+
+        if u["blocked"]:
+            parts.append("<h5 style='color:#b48ce0;margin:10px 0 4px'>"
+                         "被哪些已有功能排除</h5>")
+            for b in u["blocked"]:
+                parts.append("<div style='margin-left:8px'>%s "
+                             "<span style='color:#8993a3'>%s · 当前 %d ≥ 阈值 %d</span></div>" %
+                             (esc(b["label"]), esc(b["token"]),
+                              b["have"], b["threshold"]))
+
+        if u["steps"]:
+            parts.append("<h5 style='color:#63c98a;margin:10px 0 4px'>"
+                         "推荐解锁路线（按步）</h5>")
+            for s in u["steps"]:
+                names = "、".join(esc(x["name"]) for x in s["items"][:6])
+                if s["total"] > 6:
+                    names += " 等 %d 项" % s["total"]
+                gains = "、".join(sorted({g for x in s["items"]
+                                         for g in (x.get("gains_label")
+                                                   or x["gains"])})[:5])
+                parts.append("<div style='margin:3px 0'>第 %d 步：%s "
+                             "<span style='color:#8993a3'>→ 获得 %s</span></div>" %
+                             (s["level"], names, esc(gains)))
+            parts.append("<div style='color:#63c98a;margin-top:6px'>"
+                         "补完后「%s」就会出现在游戏的「下一步可建」列表里。</div>" %
+                         esc(u["name"]))
+            parts.append("<div style='color:#8993a3;font-size:9pt'>"
+                         "同一层多为互斥材质变体（原木 / 夯土 / 木板…），任选其一；"
+                         "步数按「每层全建」估算，只是最短路参考。</div>")
+        elif u["reason"] == "前置未满足":
+            parts.append("<div style='color:#f26b6b;margin-top:8px'>"
+                         "当前没有建筑能凑齐这些前置，需先完成对应营地任务 / 排期"
+                         "（见上方标记说明），或该标记来自旧版存档。</div>")
+
+        plab = u.get("provides_label") or {}
+        prov = "、".join("%s×%s" % (plab.get(k) or L(k), v)
+                        for k, v in (u["provides"] or {}).items()) or "无"
+        parts.append(html_line([("建成后提供", esc(prov), None),
+                                ("所需材料", esc(u["materials"] or "—"), None)]))
+        parts.append("<div style='color:#c6cfdb;margin-top:6px'>%s</div>" %
+                     esc(u["description"] or "（无描述）"))
+        parts.append("<div style='color:#8993a3;font-size:9pt;margin-top:8px'>"
+                     "提示：前置补齐后仍需 CAMP_STORAGE 区内有材料 / 工具品质，"
+                     "且有空闲随从（fabrication 达标）才能真的开工；否则条目会出现，"
+                     "但在游戏里呈灰色。</div>")
+        self.lockedDetail.setHtml("".join(parts))
 
     def _apply_supply_filter(self):
         q = (self.supplySearch.text() or "").strip().lower()
@@ -3264,9 +3669,30 @@ class MainWindow(QMainWindow):
                 entry["supplies"] = self.tblSupplies.rowCount()
                 entry["subtabs"] = self.buildSubTabs.count()
                 entry["next_detail"] = self.nextDetail.toPlainText()[:100]
-                for k, sub in enumerate(("resources", "next", "supplies")):
+                entry["locked_builds"] = self.tblLockedBuilds.rowCount()
+                entry["locked_filter"] = self.lockedCount.text()
+                entry["locked_detail"] = self.lockedDetail.toPlainText()[:160]
+                entry["score_rows"] = self.tblScore.rowCount()
+                entry["score_categories"] = self.scoreCat.count()
+                entry["score_count"] = self.scoreCount.text()
+                for k, sub in enumerate(("resources", "next", "supplies", "locked", "score")):
+                    if k >= self.buildSubTabs.count():
+                        break
                     self.buildSubTabs.setCurrentIndex(k)
                     QApplication.processEvents()
+                    if sub == "score":
+                        self.tblScore.setCurrentCell(0, 0)
+                        QApplication.processEvents()
+                        entry["score_detail"] = self.scoreDetail.toPlainText()[:160]
+                        self.scoreCat.setCurrentIndex(1)
+                        QApplication.processEvents()
+                        entry["score_cat_filter"] = self.scoreCount.text()
+                        self.scoreCat.setCurrentIndex(0)
+                        self.scoreGrade.setCurrentIndex(1)
+                        QApplication.processEvents()
+                        entry["score_grade_filter"] = self.scoreCount.text()
+                        self.scoreGrade.setCurrentIndex(0)
+                        QApplication.processEvents()
                     self.grab().save(os.path.join(out, "tab5_%s.png" % sub))
                 self.buildSubTabs.setCurrentIndex(0)
             elif key == "relations":
