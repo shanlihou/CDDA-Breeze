@@ -187,6 +187,7 @@
 #include "vpart_range.h"
 #include "weather.h"
 #include "weather_type.h"
+#include "webdav_backup.h"
 #include "worldfactory.h"
 #include "network.h"
 #include "posix_time.h"
@@ -2675,6 +2676,8 @@ input_context create_default_mode_input_context()
     ctxt.register_action( "workout" );
     ctxt.register_action( "quicksave" );
     ctxt.register_action( "quickload" );
+    ctxt.register_action( "WebDAV快速存档" );
+    ctxt.register_action( "WebDAV快速读档" );
     ctxt.register_action( "SUICIDE" );
     ctxt.register_action( "player_data" );
     ctxt.register_action( "map" );
@@ -13363,6 +13366,53 @@ void game::quickload()
     u.moves = 0;
     uquit = QUIT_NOSAVED;
 
+    main_menu::queued_world_to_load = world_name;
+    main_menu::queued_save_id_to_load = save_id;
+}
+
+void game::quicksave_webdav()
+{
+    // 没有可存的世界时直接返回（webdav::quick_backup 内部会给出提示）
+    if( world_generator == nullptr || world_generator->active_world == nullptr ) {
+        popup_getkey( _( "当前没有正在进行的世界，无法快速存档到 WebDAV。" ) );
+        return;
+    }
+
+    add_msg( m_info, _( "正在快速存档到 WebDAV，打包上传可能需要一段时间。" ) );
+    static_popup popup;
+    popup.message( "%s", _( "正在快速存档到 WebDAV，打包上传可能需要一段时间。" ) );
+    ui_manager::redraw();
+    refresh_display();
+
+    std::string err;
+    if( webdav::quick_backup( err ) ) {
+        popup_getkey( _( "已快速存档到 WebDAV。" ) );
+    } else {
+        popup_getkey( _( "快速存档到 WebDAV 失败：%s" ), err );
+    }
+}
+
+void game::quickload_webdav()
+{
+    const WORLD *active_world = world_generator != nullptr ? world_generator->active_world : nullptr;
+    if( active_world == nullptr ) {
+        popup_getkey( _( "当前没有正在进行的世界，无法从 WebDAV 快速读档。" ) );
+        return;
+    }
+    const std::string world_name = active_world->world_name;
+    const std::string &save_id = u.get_save_id();
+
+    std::string err;
+    if( !webdav::quick_load( err ) ) {
+        // 取消或失败都由 webdav 层给出提示，这里不重复弹窗
+        return;
+    }
+
+    // 与 quickload 一致：无保存退出到主菜单，由载入队列重新进入当前角色。
+    moves_since_last_save = 0;
+    last_save_timestamp = std::time( nullptr );
+    u.moves = 0;
+    uquit = QUIT_NOSAVED;
     main_menu::queued_world_to_load = world_name;
     main_menu::queued_save_id_to_load = save_id;
 }

@@ -1039,6 +1039,8 @@ class game
         void quickload();        // Loads the previously saved game if it exists
         // 当前角色是否已有可供快速读取的存档点，菜单据此决定按钮是否可用
         bool has_quickload_save() const;
+        void quicksave_webdav(); // 快速存档到 WebDAV（无菜单、无选世界，上传当前世界）
+        void quickload_webdav(); // 从 WebDAV 快速读档（恢复当前世界最新备份后重载当前角色）
         void disp_NPCs();        // Currently for debug use.  Lists global NPCs.
 
         void list_missions();       // Listed current, completed and failed missions (mission_ui.cpp)

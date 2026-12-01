@@ -421,6 +421,10 @@ std::string action_ident( action_id act )
             return "备份当前世界";
         case ACTION_WebDAV云存档:
             return "WebDAV 云存档";
+        case ACTION_WebDAV快速存档:
+            return "WebDAV快速存档";
+        case ACTION_WebDAV快速读档:
+            return "WebDAV快速读档";
         case ACTION_数据检索:
             return "数据检索";
         case ACTION_存档搜索:
@@ -462,6 +466,9 @@ bool can_action_change_worldstate( const action_id act )
         case ACTION_SAVE:
         case ACTION_QUICKSAVE:
         case ACTION_QUICKLOAD:
+        // WebDAV 快速存 / 读档与 quicksave/quickload 同属存读档，不推进世界状态
+        case ACTION_WebDAV快速存档:
+        case ACTION_WebDAV快速读档:
         case ACTION_SUICIDE:
         // Info Screens
         case ACTION_PL_INFO:
@@ -885,6 +892,9 @@ action_id handle_action_menu()
             REGISTER_ACTION( ACTION_QUICKSAVE );
             REGISTER_ACTION( ACTION_SAVE );
             REGISTER_ACTION( ACTION_QUICKLOAD );
+            // WebDAV 快速存 / 读档也无条件显示，手机端靠菜单触发
+            REGISTER_ACTION( ACTION_WebDAV快速存档 );
+            REGISTER_ACTION( ACTION_WebDAV快速读档 );
             if( hotkey_for_action( ACTION_SUICIDE, /*maximum_modifier_count=*/1 ).has_value() ) {
                 REGISTER_ACTION( ACTION_SUICIDE );
             }
@@ -1114,6 +1124,8 @@ action_id handle_main_menu()
     entries.emplace_back( ACTION_QUICKLOAD, g->has_quickload_save(),
                           hotkey_for_action( ACTION_QUICKLOAD, /*maximum_modifier_count=*/1 ),
                           ctxt.get_action_name( action_ident( ACTION_QUICKLOAD ) ) );
+    REGISTER_ACTION( ACTION_WebDAV快速存档 );
+    REGISTER_ACTION( ACTION_WebDAV快速读档 );
     // 标记 添加当前世界的选项
     REGISTER_ACTION( actionCreateWorldBackup );
     REGISTER_ACTION( ACTION_WebDAV云存档 );

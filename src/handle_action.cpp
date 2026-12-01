@@ -4799,6 +4799,14 @@ bool game::do_regular_action(action_id& act, avatar& player_character,
         quickload();
         return false;
 
+    case ACTION_WebDAV快速存档:
+        quicksave_webdav();
+        return false;
+
+    case ACTION_WebDAV快速读档:
+        quickload_webdav();
+        return false;
+
     case ACTION_PL_INFO:
         player_character.disp_info(true);
         break;

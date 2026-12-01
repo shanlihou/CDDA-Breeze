@@ -178,6 +178,15 @@ bool backup_world( const std::string &world_name, std::string &err, progress_cb 
 bool restore_world( const remote_file &file, std::string &err,
                     std::vector<std::string> *restored = nullptr, progress_cb cb = nullptr );
 
+/// 快速备份：把当前世界先存档再上传到云端（无选单、无确认），供快捷键 / 动作菜单调用。
+/// 结果提示（popup）在函数内部给出，err 保留具体失败原因。
+bool quick_backup( std::string &err );
+
+/// 快速读档：从云端找到当前世界最新的一份备份并恢复解包（保留覆盖确认）。
+/// 只负责下载 + 解包，不触发游戏重载；调用方在返回 true 后需重新载入当前角色。
+/// 结果提示（popup）在函数内部给出，err 保留具体失败原因。
+bool quick_load( std::string &err );
+
 /// 打开"WebDAV 云存档"菜单。
 /// @param in_game 是否在游戏中（游戏中会先存档，且恢复后不刷新世界列表）
 void show_menu( bool in_game = false );

@@ -1731,6 +1731,77 @@ static void do_restore( const bool in_game )
     }
 }
 
+bool quick_backup( std::string &err )
+{
+    if( !require_config() ) {
+        err = _( "还没有可用的 WebDAV 配置。" );
+        return false;
+    }
+    const std::string world_name = current_world_name();
+    if( world_name.empty() ) {
+        err = _( "当前不在任何世界中。" );
+        return false;
+    }
+    // 存档必须在主线程完成
+    g->save();
+    return run_with_spinner( _( "正在快速备份到云端" ), [&world_name]( std::string &e ) {
+        return webdav::backup_world( world_name, e, default_progress );
+    }, err );
+}
+
+bool quick_load( std::string &err )
+{
+    if( !require_config() ) {
+        err = _( "还没有可用的 WebDAV 配置。" );
+        return false;
+    }
+    const std::string world_name = current_world_name();
+    if( world_name.empty() ) {
+        err = _( "当前不在任何世界中。" );
+        return false;
+    }
+
+    // 列出云端备份，按名称倒序（新的在前）；前缀匹配当前世界名，取最新一份。
+    std::vector<remote_file> files;
+    if( !run_with_spinner( _( "正在获取云端备份列表" ), [&files]( std::string &e ) {
+        return webdav::list_files( files, e );
+    }, err ) ) {
+        return false;
+    }
+
+    const std::string prefix = world_name + "_";
+    const remote_file *chosen = nullptr;
+    for( const remote_file &f : files ) {
+        if( f.name.compare( 0, prefix.size(), prefix ) == 0 ) {
+            chosen = &f;
+            break;
+        }
+    }
+    if( chosen == nullptr ) {
+        popup( _( "云端还没有世界 \"%s\" 的备份，无法快速读档。\n请先用「快速存档到 WebDAV」上传一次。" ),
+               world_name );
+        err.clear();
+        return false;
+    }
+    const remote_file picked = *chosen;
+
+    if( !query_yn( _( "从云端最新备份 \"%s\" 快速读档？\n"
+                      "当前进度以及对本地存档的改动都会丢失，本地同名存档将被覆盖。" ),
+                   picked.name ) ) {
+        err.clear();
+        return false;
+    }
+
+    std::vector<std::string> restored;
+    if( !run_with_spinner( _( "正在下载并恢复存档" ), [&]( std::string &e ) {
+        return webdav::restore_world( picked, e, &restored, default_progress );
+    }, err ) ) {
+        return false;
+    }
+    popup( _( "已恢复云端备份：%s" ), picked.name );
+    return true;
+}
+
 /// 管理界面的按键回调：空格勾选 / A 全选
 struct manage_cb : public uilist_callback {
     std::vector<char> *marks = nullptr;

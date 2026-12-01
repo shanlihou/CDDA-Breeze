@@ -352,6 +352,8 @@ enum action_id : int {
     // 标记 添加actionCreateWorldBackup
     actionCreateWorldBackup,
     ACTION_WebDAV云存档,
+    ACTION_WebDAV快速存档,
+    ACTION_WebDAV快速读档,
     ACTION_数据检索,
     ACTION_存档搜索,
     ACTION_管理扩展按键,
