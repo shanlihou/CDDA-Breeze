@@ -5,6 +5,14 @@ concurrency:
   cancel-in-progress: false
 
 on:
+  # 推送标签即自动构建并发布：版本号从标签名解析。
+  #   git tag v12.9.0 && git push origin v12.9.0
+  #   git tag 12.9.0   && git push origin 12.9.0
+  push:
+    tags:
+      - "v*"
+      - "[0-9]*"
+      - "cdda-breeze-*"
   workflow_dispatch:
     inputs:
       version:
@@ -34,6 +42,7 @@ jobs:
       timestamp: ${{ steps.meta.outputs.timestamp }}
       tag_name: ${{ steps.meta.outputs.tag_name }}
       release_name: ${{ steps.meta.outputs.release_name }}
+      publish: ${{ steps.meta.outputs.publish }}
     steps:
       - name: 检出源码
         uses: actions/checkout@v4
@@ -45,23 +54,42 @@ jobs:
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
 
-          if [[ "${{ inputs.publish }}" == "true" && "${GITHUB_REF}" != "refs/heads/main" ]]; then
-            echo "正式发布只能从 main 分支运行，当前为 ${GITHUB_REF_NAME}。" >&2
-            exit 1
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            # 标签推送：版本号取自标签名，直接正式发布
+            TAG_NAME="${REF_NAME}"
+            VERSION="${TAG_NAME#v}"
+            VERSION="${VERSION#cdda-breeze-}"
+            # cdda-breeze-12.8.9-2026-11-14-1442 这种历史标签，只取前面的版本号
+            if [[ "${VERSION}" =~ ^([0-9]+\.[0-9]+(\.[0-9]+)?)-[0-9]{4}-[0-9]{2}-[0-9]{2}.*$ ]]; then
+              VERSION="${BASH_REMATCH[1]}"
+            fi
+            PUBLISH="true"
+          else
+            if [[ "${INPUT_PUBLISH}" == "true" && "${GITHUB_REF}" != "refs/heads/main" ]]; then
+              echo "正式发布只能从 main 分支运行，当前为 ${GITHUB_REF_NAME}。" >&2
+              exit 1
+            fi
+            VERSION="${INPUT_VERSION//[[:space:]]/}"
+            TAG_NAME=""
+            PUBLISH="${INPUT_PUBLISH}"
           fi
 
-          VERSION="${INPUT_VERSION//[[:space:]]/}"
           if [[ ! "${VERSION}" =~ ^[0-9]+(\.[0-9]+){1,2}([.-][0-9A-Za-z]+)*$ ]]; then
-            echo "版本号格式不正确：${INPUT_VERSION}。示例：12.1、12.1.1、12.1-rc1。" >&2
+            echo "版本号格式不正确：${VERSION:-<空>}。示例：v12.1、v12.1.1、v12.1-rc1。" >&2
             exit 1
           fi
 
           TIMESTAMP="$(date -u '+%Y-%m-%d-%H%M')"
           VERSION_CODE="$((120000 + GITHUB_RUN_NUMBER))"
-          TAG_NAME="cdda-breeze-${VERSION}-${TIMESTAMP}"
+          if [[ -z "${TAG_NAME}" ]]; then
+            TAG_NAME="cdda-breeze-${VERSION}-${TIMESTAMP}"
+          fi
           RELEASE_NAME="CDDA-Breeze ${VERSION} (${TIMESTAMP})"
 
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
@@ -69,36 +97,81 @@ jobs:
           echo "timestamp=${TIMESTAMP}" >> "${GITHUB_OUTPUT}"
           echo "tag_name=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
           echo "release_name=${RELEASE_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "publish=${PUBLISH}" >> "${GITHUB_OUTPUT}"
 
           echo "发布版本：${VERSION}"
           echo "Android versionCode：${VERSION_CODE}"
           echo "发布标签：${TAG_NAME}"
+          echo "是否正式发布：${PUBLISH}"
 
       - name: 检查标签是否重复
-        if: ${{ inputs.publish }}
+        if: ${{ steps.meta.outputs.publish == 'true' }}
         shell: bash
         env:
           TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
+
+          # 同一标签已经有 Release 时直接失败，避免覆盖已发布的安装包
+          if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "标签 ${TAG_NAME} 已经有一个 Release 了，请换一个新标签重新推送。" >&2
+            exit 1
+          fi
+
+          # 标签推送时标签刚由用户创建，不需要再查重
+          if [[ "${EVENT_NAME}" != "push" ]] &&
+             git ls-remote --exit-code --tags origin "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
             echo "标签 ${TAG_NAME} 已存在，请稍后重新运行。" >&2
             exit 1
           fi
 
       - name: 创建草稿发布
-        if: ${{ inputs.publish }}
+        if: ${{ steps.meta.outputs.publish == 'true' }}
         shell: bash
         env:
           TAG_NAME: ${{ steps.meta.outputs.tag_name }}
           RELEASE_NAME: ${{ steps.meta.outputs.release_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TIMESTAMP: ${{ steps.meta.outputs.timestamp }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          gh release create "${TAG_NAME}" \
-            --draft \
-            --generate-notes \
-            --target "${GITHUB_SHA}" \
-            --title "${RELEASE_NAME}"
+
+          cat > release-notes.md <<EOF
+          ## 下载
+
+          | 平台 | 文件 | 说明 |
+          | --- | --- | --- |
+          | Android | \`CDDA-Breeze-${VERSION}-android-arm64-${TIMESTAMP}.apk\` | arm64，直接安装 |
+          | Windows | \`CDDA-Breeze-${VERSION}-windows-tiles-x64-msvc-${TIMESTAMP}.zip\` | 解压后运行 \`cataclysm-tiles.exe\` |
+
+          ## 构建信息
+
+          - 版本：${VERSION}
+          - 提交：${{ github.sha }}
+          - 构建时间：${TIMESTAMP} (UTC)
+          - 触发方式：${{ github.event_name }}
+
+          > Windows 版是免安装压缩包，需要连同 \`data\`、\`gfx\`、\`lang\` 目录一起解压，单独运行 exe 无法启动。
+          EOF
+
+          # YAML 块缩进会被原样写进文件，清掉行首空格，否则 Markdown 会当成代码块
+          sed -i 's/^[[:space:]]\{1,\}//' release-notes.md
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            # 标签已存在，Release 直接挂到该标签上，不能再指定 --target
+            gh release create "${TAG_NAME}" \
+              --draft \
+              --title "${RELEASE_NAME}" \
+              --notes-file release-notes.md
+          else
+            gh release create "${TAG_NAME}" \
+              --draft \
+              --title "${RELEASE_NAME}" \
+              --notes-file release-notes.md \
+              --target "${GITHUB_SHA}"
+          fi
 
   builds:
     name: ${{ matrix.name }}
@@ -347,7 +420,7 @@ jobs:
           retention-days: 7
 
       - name: 上传正式发布文件
-        if: ${{ inputs.publish }}
+        if: ${{ needs.prepare.outputs.publish == 'true' }}
         shell: bash
         env:
           TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
@@ -362,7 +435,7 @@ jobs:
     needs:
       - prepare
       - builds
-    if: ${{ inputs.publish }}
+    if: ${{ needs.prepare.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: 将草稿发布公开
@@ -376,12 +449,13 @@ jobs:
     needs:
       - prepare
       - builds
-    if: ${{ always() && inputs.publish && needs.prepare.result == 'success' && needs.builds.result != 'success' }}
+    if: ${{ always() && needs.prepare.outputs.publish == 'true' && needs.prepare.result == 'success' && needs.builds.result != 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: 删除失败的草稿和标签
         env:
           TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
 
@@ -391,7 +465,9 @@ jobs:
             gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}"
           fi
 
-          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}" >/dev/null 2>&1; then
+          # 标签推送时标签是用户自己建的，失败也不替他删，只清掉草稿
+          if [[ "${EVENT_NAME}" != "push" ]] &&
+             gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}" >/dev/null 2>&1; then
             echo "Deleting failed release tag ${TAG_NAME}."
             gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG_NAME}"
           fi
