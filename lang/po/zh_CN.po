@@ -418972,6 +418972,10 @@ msgstr "装甲"
 msgid "Ouch, something hurts!"
 msgstr "噢！什么东西伤到了你！"
 
+#: src/character.cpp:1261
+msgid "A twinge of pain wakes you up.  Maybe check your health in the morning."
+msgstr "一阵疼痛把你从睡梦中惊醒，白天最好检查一下自己的健康状况。"
+
 #: src/character.cpp:1434
 #, c-format
 msgid "You remove the %s's harness."
@@ -422302,6 +422306,26 @@ msgstr "挖这座坟墓真是太恶心了！"
 #: src/construction.cpp:1879
 msgid "You cannot build there!"
 msgstr "你不能在这里建造！"
+
+#: src/construction.cpp
+msgid "You've reached the deepest level; there is no space left to dig down into."
+msgstr "你已经挖到了地图最底层，下面已经没有空间可以继续向下挖了。"
+
+#: src/construction.cpp
+msgid "The %s here can't be dug through — you need loose ground or a rock floor."
+msgstr "这里的%s没法挖穿——你需要松软的土地或者岩石地面。"
+
+#: src/construction.cpp
+msgid "There's furniture here; clear it before digging the staircase."
+msgstr "这里有家具，先把它搬走再挖楼梯。"
+
+#: src/construction.cpp
+msgid "There's already a construction in progress here."
+msgstr "这里已经有一项工程在进行中了。"
+
+#: src/construction.cpp
+msgid "You can't dig a staircase down here — check the ground at this spot."
+msgstr "你没法在这里挖向下的楼梯——检查一下这里的地面。"
 
 #: src/construction.cpp:1884
 msgid "You cannot deconstruct this!"
