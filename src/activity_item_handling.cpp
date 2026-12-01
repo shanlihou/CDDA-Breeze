@@ -1685,6 +1685,11 @@ static activity_reason_info can_do_activity_there( const activity_id &act, Chara
                 return activity_reason_info( do_activity_reason::NEEDS_CRAFT, false, req );
             }
         }
+        // Never fail silently: the player ordered this NPC to craft, so tell them
+        // exactly why nothing happened instead of only showing the usual goodbye.
+        you.add_msg_player_or_npc( m_bad,
+                                   _( "没有可以继续制作的半成品，制作没有开始。" ),
+                                   _( "<npcname>在工作地点附近找不到分配给自己的半成品，无法继续制作。" ) );
         return activity_reason_info::fail(do_activity_reason::ALREADY_DONE);
     } else if( act == ACT_MULTIPLE_DIS ) {
         // Is there anything to be disassembled?

@@ -3563,8 +3563,39 @@ void npc::do_npc_craft(const std::optional<tripoint>& loc, const recipe_id& goto
                 item_selection.query();
 
                 selected = item_selection.ret;
-                if (selected == 0) {
-                    assign_activity(ACT_MULTIPLE_CRAFT);
+                if( selected == 0 ) {
+                    // The dialogue workflow used to only tag the craft with "crafter" and
+                    // assign ACT_MULTIPLE_CRAFT without a placement or queue order.  The
+                    // activity layer only picks up queue entries with a positive order,
+                    // so it silently found nothing and stopped.  Write the same fields
+                    // the normal crafting queue uses and anchor the activity on the
+                    // craft's own tile.
+                    int order = 1;
+                    int picked = 0;
+                    std::optional<tripoint> placement;
+                    for( item_location &itm : craft_item_list ) {
+                        if( !itm || itm->get_var( "crafter", "" ) != name ) {
+                            continue;
+                        }
+                        itm->set_var( "crafter_id", std::to_string( getID().get_value() ) );
+                        itm->set_var( var_craft_queue_order, order++ );
+                        if( !placement ) {
+                            placement = itm.pos_bub().raw();
+                        }
+                        ++picked;
+                    }
+                    if( picked == 0 ) {
+                        add_msg_player_or_npc( m_bad,
+                                               _( "没有选中任何待制作物品，不会开始制作。" ),
+                                               _( "<npcname>没有选中任何待制作物品，不会开始制作。" ) );
+                        return;
+                    }
+                    player_activity npc_crafting( ACT_MULTIPLE_CRAFT );
+                    npc_crafting.placement = get_map().getglobal( *placement );
+                    assign_activity( npc_crafting );
+                    add_msg_player_or_npc( m_info,
+                                           _( "你开始继续制作选中的半成品。" ),
+                                           _( "<npcname>开始继续制作选中的半成品。" ) );
                 }
             } while (selected >= 1);
         }

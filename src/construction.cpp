@@ -188,6 +188,7 @@ static void do_turn_exhume( const tripoint_bub_ms &, Character & );
 
 static void failure_standard( const tripoint_bub_ms & );
 static void failure_deconstruct( const tripoint_bub_ms & );
+static void failure_downstair( const tripoint_bub_ms & );
 } // namespace construct
 
 static std::vector<construction> constructions;
@@ -1942,6 +1943,43 @@ void construct::failure_deconstruct( const tripoint_bub_ms & )
     add_msg( m_info, _( "You cannot deconstruct this!" ) );
 }
 
+// Breeze: explain exactly why a staircase can't be dug down here.
+void construct::failure_downstair( const tripoint_bub_ms &p )
+{
+    map &here = get_map();
+
+    // Reached the bottom of the map: check_down_OK() rejects any deeper level.
+    if( here.get_abs_sub().z() <= -OVERMAP_DEPTH ) {
+        add_msg( m_info, _( "You've reached the deepest level; there is nothing left to dig down into." ) );
+        return;
+    }
+
+    const ter_id t = here.ter( p );
+    const furn_id f = here.furn( p );
+    const bool diggable = t->has_flag( ter_furn_flag::TFLAG_DIGGABLE );
+
+    // The mine variant needs a rock floor; the dig variant needs a DIGGABLE surface.
+    if( !diggable && t != t_rock_floor ) {
+        add_msg( m_info, _( "The %s here can't be dug through — you need loose ground or a rock floor." ),
+                 t->name() );
+        return;
+    }
+
+    // Terrain is fine but something is occupying the spot (furniture / another structure).
+    if( f != f_null ) {
+        add_msg( m_info, _( "There's furniture here; clear it before digging the staircase." ) );
+        return;
+    }
+
+    // Fallback: already a staircase/hole below, or a partial build in the way.
+    if( here.partial_con_at( p ) ) {
+        add_msg( m_info, _( "There's already a construction in progress here." ) );
+        return;
+    }
+
+    add_msg( m_info, _( "You can't dig a staircase down here — check the ground at this spot." ) );
+}
+
 template <typename T>
 void assign_or_debugmsg( T &dest, const std::string &fun_id,
                          const std::map<std::string, T> &possible )
@@ -2108,6 +2146,7 @@ void load_construction( const JsonObject &jo )
     explain_fail_map = {{
             { "standard", construct::failure_standard },
             { "deconstruct", construct::failure_deconstruct },
+            { "downstair", construct::failure_downstair },
         }
     };
 

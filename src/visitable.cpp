@@ -466,16 +466,12 @@ const
     return inv->visit_items( func );
 }
 
-/** @relates visitable */
-VisitResponse map_cursor::visit_items(
-    const std::function<VisitResponse( item *, item * )> &func ) const
+static VisitResponse visit_items_on_map( map *here, const tripoint &p,
+        const std::function<VisitResponse( item *, item * )> &func )
 {
-    map &here = get_map();
-    tripoint p = pos();
-
     // check furniture pseudo items
-    if( here.furn( p ) != f_null ) {
-        itype_id it_id = here.furn( p )->crafting_pseudo_item;
+    if( here->furn( p ) != f_null ) {
+        itype_id it_id = here->furn( p )->crafting_pseudo_item;
         if( it_id.is_valid() ) {
             item it( it_id );
             if( visit_internal( func, &it ) == VisitResponse::ABORT ) {
@@ -485,17 +481,36 @@ VisitResponse map_cursor::visit_items(
     }
 
     // skip inaccessible items
-    if( here.has_flag( ter_furn_flag::TFLAG_SEALED, p ) &&
-        !here.has_flag( ter_furn_flag::TFLAG_LIQUIDCONT, p ) ) {
+    if( here->has_flag( ter_furn_flag::TFLAG_SEALED, p ) &&
+        !here->has_flag( ter_furn_flag::TFLAG_LIQUIDCONT, p ) ) {
         return VisitResponse::NEXT;
     }
 
-    for( item &e : here.i_at( p ) ) {
+    for( item &e : here->i_at( p ) ) {
         if( visit_internal( func, &e ) == VisitResponse::ABORT ) {
             return VisitResponse::ABORT;
         }
     }
     return VisitResponse::NEXT;
+}
+
+/** @relates visitable */
+VisitResponse map_cursor::visit_items(
+    const std::function<VisitResponse( item *, item * )> &func ) const
+{
+    map &here = get_map();
+    if( here.inbounds( pos() ) ) {
+        return visit_items_on_map( &here, pos(), func );
+    }
+
+    // item_location may point outside the reality bubble (e.g. a companion's
+    // disassembly target).  get_map() has no data for that tile, so find_index()
+    // would return -1 and poison the saved index.  Load a tiny map around the
+    // absolute position instead, as upstream #75020/#75103 do.
+    tinymap tmp;
+    const tripoint_abs_ms abs_pos = here.getglobal( pos() );
+    tmp.load( project_to<coords::sm>( project_to<coords::omt>( abs_pos ) ), false );
+    return visit_items_on_map( &tmp, tmp.getlocal( abs_pos ), func );
 }
 
 /** @relates visitable */

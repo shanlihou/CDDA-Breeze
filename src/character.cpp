@@ -1268,6 +1268,8 @@ void Character::react_to_felt_pain( int intensity )
         }
 
         if( intensity >= pain_thresh ) {
+            add_msg_if_player( m_warning,
+                               _( "A twinge of pain wakes you up.  Maybe check your health in the morning." ) );
             wake_up();
         }
     }

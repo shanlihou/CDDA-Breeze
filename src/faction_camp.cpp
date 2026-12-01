@@ -1374,21 +1374,46 @@ void basecamp::get_available_missions_by_dir( mission_data &mission_key, const p
                     return_craft = _( " (Finish) Crafting" );
                 }
 
+                //  Collect the specific recipes each companion is working on, so the
+                //  task bar shows "Forging: Iron Nail" instead of a generic "Forging".
+                std::set<std::string> recipe_names;
+                for( npc_ptr &comp : npcs.second ) {
+                    const recipe_id comp_recipe( comp->get_companion_mission().miss_id.parameters );
+                    if( comp_recipe.is_valid() ) {
+                        recipe_names.insert( comp_recipe.obj().result_name() );
+                    }
+                }
+                std::string recipe_label;
+                for( const std::string &name : recipe_names ) {
+                    if( !recipe_label.empty() ) {
+                        recipe_label += "/";
+                    }
+                    recipe_label += name;
+                }
+
                 for( npc_ptr &comp : npcs.second ) {
                     const bool done = comp->companion_mission_time_ret < calendar::turn;
                     avail |= done;
+                    const recipe_id comp_recipe( comp->get_companion_mission().miss_id.parameters );
+                    const std::string comp_recipe_name = comp_recipe.is_valid() ?
+                                                         comp_recipe.obj().result_name() : std::string();
                     entry += comp->get_name() + " ";
                     if( done ) {
                         entry += _( "[DONE]\n" );
                     } else {
                         entry += " [" +
                                  to_string( comp->companion_mission_time_ret - calendar::turn ) +
-                                 _( " left] " ) + action_of( miss_id.id );
+                                 _( " left] " ) + action_of( miss_id.id ) +
+                                 ( comp_recipe_name.empty() ? "" : string_format( " (%s)", comp_recipe_name ) );
                     }
                 }
 
+                std::string title = dir_abbr + return_craft;
+                if( !recipe_label.empty() ) {
+                    title += string_format( ": %s", recipe_label );
+                }
                 mission_key.add_return( miss_id,
-                                        dir_abbr + return_craft, entry, avail );
+                                        title, entry, avail );
             }
         }
 

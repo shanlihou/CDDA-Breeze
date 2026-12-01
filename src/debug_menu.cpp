@@ -3520,7 +3520,7 @@ static std::optional<full_save_scan_stats> full_save_scan_submaps(
     const std::vector<item_search_hit> *hits,
     const std::function<void( submap &, const tripoint &, const tripoint_abs_sm & )> &per_submap )
 {
-    // 1. 让玩家输入最大搜索范围（以玩家为中心的 overmap 数；0 = 扫全存档）
+    // 1. 让玩家输入最大搜索范围（以玩家为中心的 OMT 格数；0 = 扫全存档）
     std::string range_str = "0";
     string_input_popup range_popup;
     range_popup
@@ -3530,11 +3530,11 @@ static std::optional<full_save_scan_stats> full_save_scan_submaps(
     if( range_popup.canceled() ) {
         return std::nullopt;
     }
-    int max_range_om = 0;
+    int max_range_omt = 0;
     try {
-        max_range_om = std::max( 0, std::stoi( range_str ) );
+        max_range_omt = std::max( 0, std::stoi( range_str ) );
     } catch( const std::exception & ) {
-        max_range_om = 0;
+        max_range_omt = 0;
     }
 
     // 2. 枚举存档里所有 submap quad 文件
@@ -3545,9 +3545,10 @@ static std::optional<full_save_scan_stats> full_save_scan_submaps(
         return std::nullopt;
     }
 
-    // 玩家当前所在 overmap 坐标（用于范围过滤）
+    // 玩家当前所在 OMT 格坐标（用于范围过滤）。quad 文件名里的 ox/oy 就是
+    // 绝对 OMT 坐标（mapbuffer::find_quad_path），两边同尺度，直接相减即可。
     const tripoint_abs_ms player_abs( get_map().getabs( get_avatar().pos() ) );
-    const tripoint_abs_om player_om = project_to<coords::om>( player_abs );
+    const tripoint_abs_omt player_omt = project_to<coords::omt>( player_abs );
 
     // 3. 解析每个 quad 文件名，按范围过滤，统计真正要扫的总数
     //    一个 quad 文件名为 "<ox>.<oy>.<oz>.map"，覆盖 omt 格 (ox,oy,oz) 的 2x2 = 4 个 submap
@@ -3562,11 +3563,10 @@ static std::optional<full_save_scan_stats> full_save_scan_submaps(
         if( std::sscanf( stem.c_str(), "%d.%d.%d", &ox, &oy, &oz ) != 3 ) {
             continue;
         }
-        if( max_range_om > 0 ) {
-            const int qom_x = ox / OMAPX;
-            const int qom_y = oy / OMAPX;
-            if( std::abs( qom_x - player_om.x() ) > max_range_om ||
-                std::abs( qom_y - player_om.y() ) > max_range_om ) {
+        if( max_range_omt > 0 ) {
+            // ox/oy 与 player_omt 同为绝对 OMT 坐标：半径 5 = 玩家周围 5 个 OMT 格。
+            if( std::abs( ox - player_omt.x() ) > max_range_omt ||
+                std::abs( oy - player_omt.y() ) > max_range_omt ) {
                 continue;
             }
         }
