@@ -345,9 +345,25 @@ jobs:
           cp -r "${{ github.workspace }}/data" "${{ github.workspace }}/android/app/src/main/assets"
           cp -r "${{ github.workspace }}/gfx" "${{ github.workspace }}/android/app/src/main/assets"
 
-          printf 'keyPassword=%s\nkeyAlias=a\nstorePassword=123456\nstoreFile=%s\n' \
-            '${{ secrets.KEY_01 }}' \
-            '${{ github.workspace }}/android/a.keystore' > keystore.properties
+          # 签名密钥库随仓库提供：android/a.keystore（JKS，alias=a），store 与 key 口令同为 123456，
+          # 与本地 build.bat 一致。此前这里读 secrets.KEY_01，口令对不上时要编译十几分钟才在
+          # packageStableRelease 报 "Cannot recover key"，所以在编译前先自检，几秒钟就能暴露问题。
+          KS="${{ github.workspace }}/android/a.keystore"
+          if [[ ! -f "${KS}" ]]; then
+            echo "缺少签名密钥库：${KS}" >&2
+            exit 1
+          fi
+          if ! keytool -list -keystore "${KS}" -storepass 123456 -alias a >/dev/null 2>&1; then
+            echo "无法用 storePassword 打开 ${KS}，密钥库可能被替换过。" >&2
+            exit 1
+          fi
+          if ! keytool -certreq -keystore "${KS}" -storepass 123456 -keypass 123456 -alias a >/dev/null 2>&1; then
+            echo "别名 a 的 keyPassword 不正确，打包签名会失败。" >&2
+            exit 1
+          fi
+
+          printf 'keyPassword=123456\nkeyAlias=a\nstorePassword=123456\nstoreFile=%s\n' \
+            "${KS}" > keystore.properties
 
           chmod +x gradlew
 
