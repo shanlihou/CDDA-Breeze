@@ -159,6 +159,16 @@ jobs:
           # YAML 块缩进会被原样写进文件，清掉行首空格，否则 Markdown 会当成代码块
           sed -i 's/^[[:space:]]\{1,\}//' release-notes.md
 
+          # 上一次失败或取消的运行可能留下同名草稿（cleanup 未必跑得到），
+          # gh release create 会因此报 "already exists"。只清理草稿，已公开的发布一律不动。
+          EXISTING_DRAFT="$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq ".[] | select(.draft == true and .tag_name == \"${TAG_NAME}\") | .id" | head -n 1)"
+          if [[ -n "${EXISTING_DRAFT}" ]]; then
+            echo "Deleting stale draft release ${EXISTING_DRAFT} for ${TAG_NAME}."
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${EXISTING_DRAFT}"
+          fi
+
           if [[ "${EVENT_NAME}" == "push" ]]; then
             # 标签已存在，Release 直接挂到该标签上，不能再指定 --target
             gh release create "${TAG_NAME}" \

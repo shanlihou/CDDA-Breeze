@@ -983,9 +983,14 @@ $(TEST_MO): data/mods/TEST_DATA/lang/po/ru.po
 	mkdir -p $(dir $@)
 	msgfmt -f -o $@ $<
 
+# Keep this list free of paths containing whitespace.  Several mods under
+# data/mods have spaces in their names (e.g. "Ababa's Sky Fortress"), and the raw
+# output of `find` is split by make on whitespace, which turns those paths into
+# bogus prerequisites and fails with "No rule to make target 'data/mods/More'".
+# The JSON sources are only consumed by `make translation` (xgettext), never by
+# the msgfmt step below, so they are deliberately not tracked here.
 MO_DEPS := \
-  $(wildcard lang/*.sh lang/*.py lang/po/*.po src/*.cpp src/*.h) \
-  $(shell find data/raw data/json data/mods data/core data/help -type f -name '*.json')
+  $(wildcard lang/*.sh lang/*.py lang/po/*.po src/*.cpp src/*.h)
 
 lang/mo_built.stamp: $(MO_DEPS)
 	$(MAKE) -C lang
