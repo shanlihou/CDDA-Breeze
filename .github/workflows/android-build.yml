@@ -1,11 +1,8 @@
-name: "Android APK 自动构建"
+name: "Android APK 手动构建（debug）"
 
-# 触发条件：
-#   - 推送到 main 或 cdda_mine 分支时自动构建（用于“push 一个版本触发编译”）
-#   - 也可在 Actions 页面手动 workflow_dispatch 触发
+# 触发条件：仅在 Actions 页面手动 workflow_dispatch 触发。
+# 推送分支不再自动编译——正式包统一由 release.yml 在推送 tag 时构建并发布到 Releases。
 on:
-  push:
-    branches: [main, cdda_mine]
   workflow_dispatch:
 
 concurrency:
