@@ -86,7 +86,10 @@ jobs:
           fi
 
           TIMESTAMP="$(date -u '+%Y-%m-%d-%H%M')"
-          VERSION_CODE="$((120000 + GITHUB_RUN_NUMBER))"
+          # versionCode 与本地 build_android.bat 保持同一公式：130000 + 提交数。
+          # 若用构建序号，本地包(固定 102 或提交数)永远低于 CI 包，手机会判为降级。
+          COMMIT_COUNT="$(git rev-list --count HEAD)"
+          VERSION_CODE="$((130000 + COMMIT_COUNT))"
           if [[ -z "${TAG_NAME}" ]]; then
             TAG_NAME="cdda-breeze-${VERSION}-${TIMESTAMP}"
           fi

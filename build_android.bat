@@ -60,15 +60,19 @@ exit /b 2
 set "ROOT=%~dp0"
 set "ANDROID_DIR=%ROOT%android"
 
-REM ---------- Version: auto-detect from git when --version is not given ----------
-if not "%VERSION_OVERRIDE%"=="" goto :version_done
+REM ---------- Version: auto-detect from git (versionName + versionCode) ----------
+set "VC="
 pushd "%ROOT%"
-for /f "delims=" %%v in ('git describe --tags --always --match "v[0-9]*" --match "cdda-breeze-*" --match "CDDA-Breeze-*" 2^>nul') do (
-    if not defined VERSION_OVERRIDE set "VERSION_OVERRIDE=%%v"
+if "%VERSION_OVERRIDE%"=="" (
+    for /f "delims=" %%v in ('git describe --tags --always --match "v[0-9]*" --match "cdda-breeze-*" --match "CDDA-Breeze-*" 2^>nul') do (
+        if not defined VERSION_OVERRIDE set "VERSION_OVERRIDE=%%v"
+    )
 )
+REM versionCode must stay in step with release.yml: 130000 + commit count
+for /f "delims=" %%c in ('git rev-list --count HEAD 2^>nul') do set /a VC=130000+%%c
 popd
-:version_done
 if defined VERSION_OVERRIDE ( set "VER_DISPLAY=%VERSION_OVERRIDE%" ) else ( set "VER_DISPLAY=(gradle fallback)" )
+if defined VC ( set "VC_DISPLAY=%VC%" ) else ( set "VC_DISPLAY=(gradle fallback)" )
 
 echo.
 echo ============================================================
@@ -79,7 +83,7 @@ echo   SDK        : %SDK_DIR%
 echo   ��������   : %BUILD_TYPE%
 echo   ���������� : %JOBS%
 echo   ABI        : arm64-v8a=%ABI_ARM64%  armeabi-v7a=%ABI_ARM32%
-echo   Version    : %VER_DISPLAY%
+echo   Version    : %VER_DISPLAY%  ^(versionCode %VC_DISPLAY%^)
 echo.
 
 REM ---------- ��鹤�̽ṹ ----------
@@ -165,6 +169,7 @@ REM ---------- ���� ----------
 set "GRADLE_OPTS=-Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000 %GRADLE_OPTS%"
 set "GRADLE_ARGS=assemble%BUILD_TYPE% --console=plain -Poverride_ndkVersion=%NDK_VER% -Pabi_arm_32=%ABI_ARM32% -Pabi_arm_64=%ABI_ARM64%"
 if not "%VERSION_OVERRIDE%"=="" set "GRADLE_ARGS=%GRADLE_ARGS% -Poverride_version=%VERSION_OVERRIDE%"
+if defined VC set "GRADLE_ARGS=%GRADLE_ARGS% -Poverride_versionCode=%VC%"
 
 echo.
 echo ��ʼ�������״���Ҫ���� 385 �� C++ �ļ��������ĵȴ�...
