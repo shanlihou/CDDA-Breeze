@@ -44,7 +44,7 @@ echo   debug             ���� debug ��
 echo   --sdk  ^<·��^>    ָ�� Android SDK Ŀ¼��Ĭ�� D:\soft\android_sdk
 echo   --ndk  ^<�汾^>    ָ�� NDK �汾��Ĭ�� 25.2.9519653
 echo   --jobs ^<N^>       ԭ�����벢����������Ĭ�� 16
-echo   --version ^<��^>   ���ǰ汾�ţ����� CDDA-Breeze-12.7
+echo   --version ^<ver^>   override version (default: auto from git describe)
 echo   --abi32           ͬʱ���� armeabi-v7a�������һ��ԭ�����룩
 echo   --clean           ����ǰ��ִ�� gradlew clean
 echo   --no-pause        ��������ͣ
@@ -60,6 +60,16 @@ exit /b 2
 set "ROOT=%~dp0"
 set "ANDROID_DIR=%ROOT%android"
 
+REM ---------- Version: auto-detect from git when --version is not given ----------
+if not "%VERSION_OVERRIDE%"=="" goto :version_done
+pushd "%ROOT%"
+for /f "delims=" %%v in ('git describe --tags --always --match "v[0-9]*" --match "cdda-breeze-*" --match "CDDA-Breeze-*" 2^>nul') do (
+    if not defined VERSION_OVERRIDE set "VERSION_OVERRIDE=%%v"
+)
+popd
+:version_done
+if defined VERSION_OVERRIDE ( set "VER_DISPLAY=%VERSION_OVERRIDE%" ) else ( set "VER_DISPLAY=(gradle fallback)" )
+
 echo.
 echo ============================================================
 echo   CDDA-Breeze Android APK ����
@@ -69,6 +79,7 @@ echo   SDK        : %SDK_DIR%
 echo   ��������   : %BUILD_TYPE%
 echo   ���������� : %JOBS%
 echo   ABI        : arm64-v8a=%ABI_ARM64%  armeabi-v7a=%ABI_ARM32%
+echo   Version    : %VER_DISPLAY%
 echo.
 
 REM ---------- ��鹤�̽ṹ ----------
