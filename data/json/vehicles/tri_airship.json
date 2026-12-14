@@ -1,0 +1,39 @@
+[
+  {
+    "type": "vehicle",
+    "id": "tri_airship",
+    "name": "三层飞艇（教学）",
+    "//": "三层载具教学样例。mount_z=0/1/2 表示部件所在甲板层；中心格(0,0)每层各装一个 ladder_3 绳梯，供逐层上下。debug 菜单可一键生成。",
+    "parts": [
+      { "x": 0, "y": 0, "mount_z": 0, "parts": [ "frame_wood", "wooden_aisle", "controls", "ladder_3", "airship_balloon" ] },
+      { "x": 1, "y": 0, "mount_z": 0, "parts": [ "frame_wood", "seat_wood", "airship_balloon" ] },
+      { "x": -1, "y": 0, "mount_z": 0, "parts": [ "frame_wood", "seat_wood", "airship_balloon" ] },
+      { "x": 0, "y": 1, "mount_z": 0, "parts": [ "frame_wood", "seat_wood", "airship_balloon" ] },
+      { "x": 0, "y": -1, "mount_z": 0, "parts": [ "frame_wood", "seat_wood", "airship_balloon" ] },
+      { "x": 1, "y": 1, "mount_z": 0, "parts": [ "frame_wood", "airship_balloon" ] },
+      { "x": 1, "y": -1, "mount_z": 0, "parts": [ "frame_wood", "airship_balloon" ] },
+      { "x": -1, "y": 1, "mount_z": 0, "parts": [ "frame_wood", "airship_balloon" ] },
+      { "x": -1, "y": -1, "mount_z": 0, "parts": [ "frame_wood", "airship_balloon" ] },
+
+      { "x": 0, "y": 0, "mount_z": 1, "parts": [ "frame_wood", "wooden_aisle", "ladder_3", "airship_balloon" ] },
+      { "x": 1, "y": 0, "mount_z": 1, "parts": [ "frame_wood", "seat_wood", "airship_balloon" ] },
+      { "x": -1, "y": 0, "mount_z": 1, "parts": [ "frame_wood", "seat_wood", "airship_balloon" ] },
+      { "x": 0, "y": 1, "mount_z": 1, "parts": [ "frame_wood", "seat_wood", "airship_balloon" ] },
+      { "x": 0, "y": -1, "mount_z": 1, "parts": [ "frame_wood", "seat_wood", "airship_balloon" ] },
+      { "x": 1, "y": 1, "mount_z": 1, "parts": [ "frame_wood", "airship_balloon" ] },
+      { "x": 1, "y": -1, "mount_z": 1, "parts": [ "frame_wood", "airship_balloon" ] },
+      { "x": -1, "y": 1, "mount_z": 1, "parts": [ "frame_wood", "airship_balloon" ] },
+      { "x": -1, "y": -1, "mount_z": 1, "parts": [ "frame_wood", "airship_balloon" ] },
+
+      { "x": 0, "y": 0, "mount_z": 2, "parts": [ "frame_wood", "wooden_aisle", "ladder_3", "airship_balloon" ] },
+      { "x": 1, "y": 0, "mount_z": 2, "parts": [ "frame_wood", "seat_wood", "airship_balloon" ] },
+      { "x": -1, "y": 0, "mount_z": 2, "parts": [ "frame_wood", "seat_wood", "airship_balloon" ] },
+      { "x": 0, "y": 1, "mount_z": 2, "parts": [ "frame_wood", "seat_wood", "airship_balloon" ] },
+      { "x": 0, "y": -1, "mount_z": 2, "parts": [ "frame_wood", "seat_wood", "airship_balloon" ] },
+      { "x": 1, "y": 1, "mount_z": 2, "parts": [ "frame_wood", "airship_balloon" ] },
+      { "x": 1, "y": -1, "mount_z": 2, "parts": [ "frame_wood", "airship_balloon" ] },
+      { "x": -1, "y": 1, "mount_z": 2, "parts": [ "frame_wood", "airship_balloon" ] },
+      { "x": -1, "y": -1, "mount_z": 2, "parts": [ "frame_wood", "airship_balloon" ] }
+    ]
+  }
+]

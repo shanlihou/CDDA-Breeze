@@ -840,6 +840,8 @@ class npc : public Character
         std::string get_current_status() const;
         /// Returns the current activity name (reading, disassembling, etc.), or "nothing"
         std::string get_current_activity() const;
+        /// 诊断用：记录最近一次 AI 决策及转入原因（不改变行为）
+        void record_ai_decision( npc_action action );
 
         // Interaction with the player
         void form_opinion( const Character &you );
@@ -1395,6 +1397,9 @@ class npc : public Character
         std::string ai_prompt_from_class_json; // 从npc_class json读取的ai_prompt
         std::string ai_prompt_for_image_from_npc_json;
         std::string ai_prompt_for_image_from_class_json;
+        // AI 调试诊断：仅在决策变化时记录，不参与存档、不影响行为
+        std::string last_ai_action; // NOLINT(cata-serialize)
+        std::string last_ai_reason; // NOLINT(cata-serialize)
         /**
          * Do some cleanup and caching as npc is being unloaded from map.
          */

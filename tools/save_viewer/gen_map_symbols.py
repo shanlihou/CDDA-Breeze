@@ -113,11 +113,15 @@ def first_symbol(val) -> str:
 def collect(game_dir: str):
     root = os.path.join(game_dir, "data", "json")
     terrain, furniture, omt = {}, {}, {}
+    terrain_flags = {}     # 地形 id -> flags 列表（支撑计算用）
     inherits = []          # (target_dict, id, copy_from) 延迟解析 copy-from
+    flag_inherits = []     # (ids, copy_from) 地形 flags 继承
     for path in sorted(glob.glob(os.path.join(root, "**", "*.json"), recursive=True)):
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             text = fh.read()
-        if '"symbol"' not in text and '"sym"' not in text:
+        has_symbol = '"symbol"' in text or '"sym"' in text
+        has_flags = '"flags"' in text
+        if not has_symbol and not has_flags:
             continue
         data = parse_json(path)
         for obj in as_list(data):
@@ -130,6 +134,14 @@ def collect(game_dir: str):
                 continue
             ids = [str(x) for x in as_list(obj.get("id")) if x]
             if not ids:
+                continue
+            if typ == "terrain" and "flags" in obj:
+                fl = [str(f) for f in as_list(obj.get("flags")) if f]
+                for tid in ids:
+                    terrain_flags[tid] = fl
+                if obj.get("copy-from"):
+                    flag_inherits.append((ids, str(obj["copy-from"])))
+            if not has_symbol:
                 continue
             target = terrain if typ == "terrain" else (furniture if typ == "furniture" else omt)
             # 大地图地形用 "sym"，tile 地形/家具用 "symbol"
@@ -160,7 +172,15 @@ def collect(game_dir: str):
                 entry[2] = src[2]
             if entry[1] == PALETTE["light_gray"] and src[1]:
                 entry[1] = src[1]
-    return terrain, furniture, omt
+    # flags 继承：子地形没显式写 flags 时沿用父地形
+    for ids, parent in flag_inherits:
+        pf = terrain_flags.get(parent)
+        if not pf:
+            continue
+        for tid in ids:
+            if tid not in terrain_flags:
+                terrain_flags[tid] = pf
+    return terrain, furniture, omt, terrain_flags
 
 
 def main():
@@ -173,7 +193,7 @@ def main():
         print("错误：找不到 %s/data/json，请用 --game-dir 指定仓库根目录" % game_dir)
         return 1
 
-    terrain, furniture, omt = collect(game_dir)
+    terrain, furniture, omt, terrain_flags = collect(game_dir)
     payload = {
         "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "game_dir": game_dir,
@@ -181,6 +201,7 @@ def main():
         "terrain": terrain,
         "furniture": furniture,
         "overmap_terrain": omt,
+        "terrain_flags": terrain_flags,
     }
     with open(args.out, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))

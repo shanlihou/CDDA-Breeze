@@ -1464,9 +1464,25 @@ void vehicle_prototype::load( const JsonObject &jo )
 
     vgroups[ vgroup_id( vid.str() ) ].add_vehicle( vid, 100 );
 
-    const auto add_part_obj = [&]( const JsonObject & part, point pos ) {
+    // 多层载具：从部件对象读取可选 "mount_z"（甲板层 0..MAX_VEHICLE_DECK-1），
+    // 越界则钳制并报错，避免原型加载出非法层号的部件。
+    const auto read_mount_z = [&]( const JsonObject &part ) {
+        if( !part.has_int( "mount_z" ) ) {
+            return 0;
+        }
+        const int z = part.get_int( "mount_z" );
+        if( z < 0 || z >= MAX_VEHICLE_DECK ) {
+            debugmsg( "invalid mount_z %d in vehicle %s, clamped to [0,%d)",
+                      z, vid.c_str(), MAX_VEHICLE_DECK );
+            return std::clamp( z, 0, MAX_VEHICLE_DECK - 1 );
+        }
+        return z;
+    };
+
+    const auto add_part_obj = [&]( const JsonObject & part, point pos, int mount_z ) {
         part_def pt;
         pt.pos = pos;
+        pt.mount_z = mount_z;
         std::tie( pt.part, pt.variant ) = get_vpart_id_variant( part.get_string( "part" ) );
 
         assign( part, "ammo", pt.with_ammo, true, 0, 100 );
@@ -1477,9 +1493,10 @@ void vehicle_prototype::load( const JsonObject &jo )
         vproto.parts.push_back( pt );
     };
 
-    const auto add_part_string = [&]( const std::string & part, point pos ) {
+    const auto add_part_string = [&]( const std::string & part, point pos, int mount_z ) {
         part_def pt;
         pt.pos = pos;
+        pt.mount_z = mount_z;
         std::tie( pt.part, pt.variant ) = get_vpart_id_variant( part );
 
         vproto.parts.push_back( pt );
@@ -1492,17 +1509,20 @@ void vehicle_prototype::load( const JsonObject &jo )
 
     for( JsonObject part : jo.get_array( "parts" ) ) {
         point pos = point( part.get_int( "x" ), part.get_int( "y" ) );
+        // "mount_z" 写在格子对象上，整格部件同属一个甲板层；缺省 0。
+        // 子部件对象若单独带 "mount_z" 也支持（可覆盖整格值）。
+        const int cell_z = read_mount_z( part );
 
         if( part.has_string( "part" ) ) {
-            add_part_obj( part, pos );
+            add_part_obj( part, pos, cell_z );
         } else if( part.has_array( "parts" ) ) {
             for( const JsonValue entry : part.get_array( "parts" ) ) {
                 if( entry.test_string() ) {
                     std::string part_name = entry.get_string();
-                    add_part_string( part_name, pos );
+                    add_part_string( part_name, pos, cell_z );
                 } else {
                     JsonObject subpart = entry.get_object();
-                    add_part_obj( subpart, pos );
+                    add_part_obj( subpart, pos, subpart.has_int( "mount_z" ) ? read_mount_z( subpart ) : cell_z );
                 }
             }
         }
@@ -1604,10 +1624,12 @@ void vehicle_prototype::finalize()
                 continue;
             }
 
-            if( blueprint.install_part( pt.pos, pt.part, pt.variant ) < 0 ) {
-                debugmsg( "init_vehicles: '%s' part '%s'(%d) can't be installed to %d,%d",
+            // 多层载具：安装到指定甲板层；force=true 跳过 can_mount 的锚定检查，
+            // 因为原型 JSON 的部件顺序即安装顺序（结构件在前），且这里按设计直接建好整车。
+            if( blueprint.install_part( pt.pos, pt.part, pt.variant, true, pt.mount_z ) < 0 ) {
+                debugmsg( "init_vehicles: '%s' part '%s'(%d) can't be installed to %d,%d,z%d",
                           blueprint.name, pt.part.c_str(),
-                          blueprint.part_count(), pt.pos.x, pt.pos.y );
+                          blueprint.part_count(), pt.pos.x, pt.pos.y, pt.mount_z );
             }
 
             std::vector<itype_id> migrated;

@@ -807,6 +807,7 @@ void npc::move()
     regen_ai_cache();
     // NPCs under operation should just stay still
     if( activity.id() == ACT_OPERATION || activity.id() == ACT_SPELLCASTING ) {
+        record_ai_decision( npc_player_activity );
         execute_action( npc_player_activity );
         return;
     }
@@ -865,6 +866,7 @@ void npc::move()
     // A held NPC ignores threats, sounds, needs, and tactical repositioning.  Fire and acid
     // are handled above so a static quest giver can still step off an immediately lethal tile.
     if( hold_position ) {
+        record_ai_decision( npc_pause );
         move_pause();
         return;
     }
@@ -1069,6 +1071,7 @@ void npc::move()
         action = method_of_attack();
     }
 
+    record_ai_decision( action );
     add_msg_debug( debugmode::DF_NPC, "%s chose action %s.", get_name(), npc_action_name( action ) );
     execute_action( action );
 }
@@ -4483,6 +4486,75 @@ void print_action( const char *prepend, npc_action action )
     if( action != npc_undecided ) {
         add_msg_debug( debugmode::DF_NPC, prepend, npc_action_name( action ) );
     }
+}
+
+void npc::record_ai_decision( const npc_action action )
+{
+    // 只在决策发生变化时记录，避免每回合拼字符串，也正好保留“转入该状态”的原因
+    if( action == npc_undecided ) {
+        return;
+    }
+    const std::string action_name = npc_action_name( action );
+    if( action_name == last_ai_action ) {
+        return;
+    }
+    last_ai_action = action_name;
+
+    if( action == npc_sleep ) {
+        if( get_fatigue() > fatigue_levels::MASSIVE_FATIGUE ) {
+            last_ai_reason = "睡眠：疲劳超过 MASSIVE_FATIGUE（无视 allow_sleep）";
+        } else if( rules.has_flag( ally_rule::allow_sleep ) &&
+                   get_fatigue() >= fatigue_levels::TIRED ) {
+            last_ai_reason = "睡眠：疲劳 >= TIRED 且 allow_sleep=true";
+        } else if( get_player_character().in_sleep_state() ) {
+            last_ai_reason = "睡眠：玩家在睡觉，跟随入睡";
+        } else {
+            last_ai_reason = "睡眠：address_needs 判定需要休息";
+        }
+        return;
+    }
+
+    if( action == npc_pause || action == npc_goto_destination ||
+        action == npc_return_to_guard_pos ) {
+        std::string why;
+        if( has_trait( trait_NPC_HOLD_POSITION ) ) {
+            why = "固定位置（NPC_HOLD_POSITION），跳过常规决策";
+        } else if( is_guarding() || is_patrolling() ) {
+            why = "站岗/巡逻：is_stationary=true";
+        } else if( assigned_camp ) {
+            why = "营地空闲：assigned_camp=true";
+        } else if( in_vehicle ) {
+            why = "在载具上原地停留";
+        } else {
+            why = "is_stationary=true（跟随但目标点=当前位置）";
+        }
+        last_ai_reason = string_format(
+                             "%s；mission=%d, previous_mission=%d, attitude=%s, activity=%s, backlog=%zu",
+                             why, static_cast<int>( mission ), static_cast<int>( previous_mission ),
+                             npc_attitude_id( get_attitude() ),
+                             activity ? activity.id().str() : std::string( "无" ), backlog.size() );
+        return;
+    }
+
+    if( action == npc_player_activity ) {
+        last_ai_reason = string_format(
+                             "执行工作：activity=%s, current_activity_id=%s, backlog=%zu, attitude=%s, assigned_camp=%s",
+                             activity ? activity.id().str() : std::string( "无" ),
+                             current_activity_id ? current_activity_id.str() : std::string( "无" ),
+                             backlog.size(), npc_attitude_id( get_attitude() ),
+                             assigned_camp ? "是" : "否" );
+        return;
+    }
+
+    if( action == npc_investigate_sound ) {
+        last_ai_reason = string_format( "调查声音：alerts=%zu, danger=%.2f",
+                                        ai_cache.sound_alerts.size(), ai_cache.danger );
+        return;
+    }
+
+    last_ai_reason = string_format( "move() 优先级选中；attitude=%s, mission=%d, activity=%s",
+                                    npc_attitude_id( get_attitude() ), static_cast<int>( mission ),
+                                    activity ? activity.id().str() : std::string( "无" ) );
 }
 
 const Creature *npc::current_target() const

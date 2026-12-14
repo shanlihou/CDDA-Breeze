@@ -581,6 +581,9 @@ struct vehicle_prototype {
         std::set<itype_id> ammo_types;
         std::pair<int, int> ammo_qty = { -1, -1 };
         itype_id fuel = itype_id::NULL_ID();
+        // 多层载具：部件所在的甲板层（0=底层），见 vehicle::MAX_VEHICLE_DECK。
+        // 原型 JSON 用可选的 "mount_z" 指定；缺省为 0，保持原有单层载具行为不变。
+        int mount_z = 0;
     };
 
     struct zone_def {

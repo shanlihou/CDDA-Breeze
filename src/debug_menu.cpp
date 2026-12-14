@@ -236,6 +236,7 @@ std::string enum_to_string<debug_menu::debug_menu_index>( debug_menu::debug_menu
         case debug_menu::debug_menu_index::ACTIVATE_EOC: return "ACTIVATE_EOC";
         case debug_menu::debug_menu_index::EXPORT_OVERMAP_SPECIAL: return "EXPORT_OVERMAP_SPECIAL";
         case debug_menu::debug_menu_index::SPAWN_COLD_ROOM_SAMPLE: return "SPAWN_COLD_ROOM_SAMPLE";
+        case debug_menu::debug_menu_index::SPAWN_TRI_AIRSHIP: return "SPAWN_TRI_AIRSHIP";
         // *INDENT-ON*
         case debug_menu::debug_menu_index::last:
             break;
@@ -536,6 +537,7 @@ static int spawning_uilist()
         { uilist_entry( debug_menu_index::SPAWN_NPC, true, 'n', _( "Spawn NPC" ) ) },
         { uilist_entry( debug_menu_index::SPAWN_MON, true, 'm', _( "Spawn monster" ) ) },
         { uilist_entry( debug_menu_index::SPAWN_VEHICLE, true, 'v', _( "Spawn a vehicle" ) ) },
+        { uilist_entry( debug_menu_index::SPAWN_TRI_AIRSHIP, true, 't', "生成三层飞艇（多层载具教学）" ) },
         { uilist_entry( debug_menu_index::SPAWN_ARTIFACT, true, 'a', _( "Spawn artifact" ) ) },
         { uilist_entry( debug_menu_index::SPAWN_CLAIRVOYANCE, true, 'c', _( "Spawn clairvoyance artifact" ) ) },
     };
@@ -2521,6 +2523,40 @@ static void debug_menu_spawn_vehicle()
     }
 }
 
+// 教学样例：生成三层飞艇，供学习多层载具与载具绳梯的搭建。
+static void debug_menu_spawn_tri_airship()
+{
+    avatar &player_character = get_avatar();
+    map &here = get_map();
+    if( here.veh_at( player_character.pos() ) ) {
+        debugmsg( "There's already a vehicle here" );
+        return;
+    }
+
+    const vproto_id tri_airship( "tri_airship" );
+    if( !tri_airship.is_valid() ) {
+        debugmsg( "tri_airship prototype not loaded" );
+        return;
+    }
+
+    // Undamaged，直接生成整车；中心格(0,0)有 controls + aisle，可自动登乘。
+    const tripoint dest = player_character.pos();
+    vehicle *veh = here.add_vehicle( tri_airship, dest, -90_degrees, 100, -1 );
+    if( veh == nullptr ) {
+        debugmsg( "Failed to spawn tri_airship" );
+        return;
+    }
+    if( here.veh_at( dest ).part_with_feature( VPFLAG_BOARDABLE, true ) ) {
+        here.board_vehicle( dest, &player_character );
+    }
+
+    popup( _( "三层飞艇已生成（甲板 mount_z=0/1/2）。\n"
+              "每条甲板中心格各装了一个三节绳梯 ladder_3。\n"
+              "站在中心格按 > 逐层向下，按 < 沿绳梯逐层向上；\n"
+              "上层甲板靠下层 frame_wood 的 SUPPORTS_ABOVE 支撑。\n"
+              "到载具界面按层级切换键查看/编辑各层部件（见 data/json/vehicles/tri_airship.json）。" ) );
+}
+
 static void debug_menu_change_time()
 {
     calendar::turn = calendar_ui::select_time_point( calendar::turn, _( "Select time point" ) );
@@ -3180,15 +3216,25 @@ static void item_search_finish( item_search_kind kind,
                                 const full_save_scan_stats *stats,
                                 const std::string &extra_info = std::string() )
 {
+    // 结果按到玩家的直线距离升序排列（近 → 远），同距离保持原收集顺序。
+    // 所有搜索（内存/全存档、物品/载具/家具/品质）都汇总到这里，排一次即可全覆盖；
+    // 历史记录也一并保存排序后的顺序。
+    std::vector<item_search_hit> ordered = hits;
+    const tripoint_abs_ms player_abs( get_map().getabs( get_avatar().pos() ) );
+    std::stable_sort( ordered.begin(), ordered.end(),
+    [&]( const item_search_hit &a, const item_search_hit &b ) {
+        return rl_dist( player_abs, a.pos ) < rl_dist( player_abs, b.pos );
+    } );
+
     const bool saved = ( refresh_id > 0 )
-                       ? item_search_history_refresh( refresh_id, hits )
-                       : item_search_history_append( kind, pattern, query, hits );
+                       ? item_search_history_refresh( refresh_id, ordered )
+                       : item_search_history_append( kind, pattern, query, ordered );
     const std::string scope_txt = entire_save ? _( "entire save" ) : _( "loaded map" );
     std::string header = query.empty()
                          ? string_format( _( "Found %d match(es) in the %s." ),
-                                          static_cast<int>( hits.size() ), scope_txt )
+                                          static_cast<int>( ordered.size() ), scope_txt )
                          : string_format( _( "Found %d match(es) for \"%s\" in the %s." ),
-                                          static_cast<int>( hits.size() ), pattern, scope_txt );
+                                          static_cast<int>( ordered.size() ), pattern, scope_txt );
     if( !extra_info.empty() ) {
         header += "\n" + extra_info;
     }
@@ -3203,7 +3249,7 @@ static void item_search_finish( item_search_kind kind,
     item_search_show_results(
         string_format( _( "%s search results (%s)" ),
                        item_search_kind_label( kind ), scope_txt ),
-        header, hits );
+        header, ordered );
 }
 
 // 第一层菜单：按搜索对象分四个类目（物品 / 载具组件 / 工具功能 / 家具）
@@ -4174,6 +4220,10 @@ void debug()
 
         case debug_menu_index::SPAWN_VEHICLE:
             debug_menu_spawn_vehicle();
+            break;
+
+        case debug_menu_index::SPAWN_TRI_AIRSHIP:
+            debug_menu_spawn_tri_airship();
             break;
 
         case debug_menu_index::CHANGE_SKILLS: {

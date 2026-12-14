@@ -118,6 +118,7 @@ void do_craft(npc&);
 void do_disassembly( npc &p );
 void edit_ai_prompt( npc &p );
 void edit_ai_prompt_for_image(npc& p);
+void show_npc_ai_status( npc &p );
 
 } // namespace talk_function
 

@@ -676,6 +676,101 @@ void talk_function::edit_ai_prompt_for_image(npc& n) {
     }
 }
 
+static std::string ai_mission_label( npc_mission m )
+{
+    switch( m ) {
+        case NPC_MISSION_NULL:
+            return "无 (NULL)";
+        case NPC_MISSION_LEGACY_1:
+        case NPC_MISSION_LEGACY_2:
+        case NPC_MISSION_LEGACY_3:
+            return "旧任务 (LEGACY)";
+        case NPC_MISSION_SHELTER:
+            return "避难 (SHELTER)";
+        case NPC_MISSION_SHOPKEEP:
+            return "看店 (SHOPKEEP)";
+        case NPC_MISSION_GUARD_ALLY:
+            return "守卫同伴 (GUARD_ALLY)";
+        case NPC_MISSION_GUARD:
+            return "站岗 (GUARD)";
+        case NPC_MISSION_GUARD_PATROL:
+            return "巡逻 (GUARD_PATROL)";
+        case NPC_MISSION_ACTIVITY:
+            return "执行任务 (ACTIVITY)";
+        case NPC_MISSION_TRAVELLING:
+            return "旅行 (TRAVELLING)";
+    }
+    return string_format( "未知 (%d)", static_cast<int>( m ) );
+}
+
+void talk_function::show_npc_ai_status( npc &who )
+{
+    const std::string activity_name = who.activity ? who.activity.id().str() : std::string( "无" );
+    const std::string activity_verb = who.activity ?
+                                      who.activity.id().obj().verb().translated() : std::string( "-" );
+    std::string backlog_ids;
+    for( const player_activity &act : who.backlog ) {
+        if( !backlog_ids.empty() ) {
+            backlog_ids += ", ";
+        }
+        backlog_ids += act.id().str();
+    }
+    if( backlog_ids.empty() ) {
+        backlog_ids = "无";
+    }
+
+    std::string job_ids;
+    for( const activity_id &job : who.job.get_prioritised_vector() ) {
+        if( who.job.get_priority_of_job( job ) <= 0 ) {
+            continue;
+        }
+        if( !job_ids.empty() ) {
+            job_ids += ", ";
+        }
+        job_ids += job.str();
+    }
+    if( job_ids.empty() ) {
+        job_ids = "无";
+    }
+
+    const Creature *target = who.current_target();
+    std::string info = string_format( "【%s 的 AI 状态】\n", who.get_name() );
+    info += string_format( "当前状态: %s\n", who.get_current_status() );
+    info += string_format( "当前活动: %s (%s)，进度 %d/%d，可打断=%s\n",
+                           activity_name, activity_verb,
+                           who.activity ? who.activity.moves_left : 0,
+                           who.activity ? who.activity.moves_total : 0,
+                           who.activity && who.activity.interruptable ? "是" : "否" );
+    info += string_format( "待办活动(backlog): %s\n", backlog_ids );
+    info += string_format( "上次 AI 决策: %s\n",
+                           who.last_ai_action.empty() ? "未记录" : who.last_ai_action );
+    info += string_format( "转入原因: %s\n",
+                           who.last_ai_reason.empty() ? "未记录" : who.last_ai_reason );
+    info += string_format( "态度: %s / %s\n", npc_attitude_id( who.get_attitude() ),
+                           npc_attitude_name( who.get_attitude() ) );
+    info += string_format( "之前态度: %s / %s\n", npc_attitude_id( who.get_previous_attitude() ),
+                           npc_attitude_name( who.get_previous_attitude() ) );
+    info += string_format( "任务: %s，之前任务: %s\n", ai_mission_label( who.mission ),
+                           ai_mission_label( who.previous_mission ) );
+    info += string_format( "岗位: 站岗=%s 巡逻=%s 静止=%s，assigned_camp=%s\n",
+                           who.is_guarding() ? "是" : "否", who.is_patrolling() ? "是" : "否",
+                           who.is_stationary() ? "是" : "否", who.assigned_camp ? "是" : "否" );
+    info += string_format( "守卫点: %s，目标点: %s，路径长: %zu\n",
+                           who.guard_pos ? who.guard_pos->to_string() : std::string( "无" ),
+                           who.goal.to_string(), who.path.size() );
+    info += string_format( "工作: has_job=%s，任务列表=%s，current_activity_id=%s\n",
+                           who.has_job() ? "是" : "否", job_ids,
+                           who.current_activity_id ? who.current_activity_id.str() : std::string( "无" ) );
+    info += string_format( "睡眠条件: fatigue=%d (TIRED=%d, MASSIVE=%d)，allow_sleep=%s，玩家睡觉=%s\n",
+                           who.get_fatigue(), static_cast<int>( fatigue_levels::TIRED ),
+                           static_cast<int>( fatigue_levels::MASSIVE_FATIGUE ),
+                           who.rules.has_flag( ally_rule::allow_sleep ) ? "是" : "否",
+                           get_player_character().in_sleep_state() ? "是" : "否" );
+    info += string_format( "战斗目标: %s\n", target != nullptr ? target->disp_name() : "无" );
+    info += "\n优先级参考: 危险/逃跑 > 声音调查 > 需求(睡觉) > 玩家指令/工作 > 站岗/跟随 > 长期目标\n";
+    popup( info, PF_FULLSCREEN );
+}
+
 static const activity_id ACT_AIM( "ACT_AIM" );
 static const activity_id ACT_SOCIALIZE( "ACT_SOCIALIZE" );
 static const activity_id ACT_TRAIN( "ACT_TRAIN" );

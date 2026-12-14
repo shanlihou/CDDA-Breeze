@@ -585,6 +585,97 @@ def symbol_of(kind: str, ident: str, fallback: str = "?") -> tuple:
     return fallback, "#6b7482", ident
 
 
+def terrain_flags(tid: str) -> set:
+    """返回地形 id 的 flag 集合；未收录或空 id 返回空集。"""
+    if not tid:
+        return set()
+    table = (load_map_symbols().get("terrain_flags") or {}).get(tid)
+    return set(table or [])
+
+
+def collapse_analysis(get_tid, tx: int, ty: int, tz: int,
+                      removed_below: bool = False, overmap_depth: int = 10) -> dict:
+    """复刻 map::collapse_check() 的评分，返回逐格明细。
+
+    get_tid(x, y, z) -> 地形 id 或 None。
+    removed_below=True 时把正下方那格当作"已经被挖掉"，用于预判挖开某格后
+    它楼上那一层会不会塌。
+    """
+    tid = get_tid(tx, ty, tz)
+    fl = terrain_flags(tid)
+    collapses = "COLLAPSES" in fl
+    supports_roof = "SUPPORTS_ROOF" in fl
+    single = "SINGLE_SUPPORT" in fl
+    score = 0 if tz == overmap_depth else -5
+
+    below, same = [], []
+    if tz > -overmap_depth:
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                bt = get_tid(tx + dx, ty + dy, tz - 1)
+                bf = terrain_flags(bt)
+                pts, why = 0, []
+                center = dx == 0 and dy == 0
+                if "SUPPORTS_ROOF" in bf and not (center and removed_below):
+                    pts += 1
+                    why.append("支撑")
+                    if "WALL" in bf:
+                        pts += 2
+                        why.append("墙")
+                    if center:
+                        pts += 2
+                        why.append("正下方")
+                score += pts
+                if single:
+                    score = 0
+                    why.append("单点支撑归零")
+                below.append({"x": tx + dx, "y": ty + dy, "tid": bt,
+                              "flags": bf, "pts": pts, "why": why,
+                              "center": center})
+
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dx == 0 and dy == 0:
+                continue
+            st = get_tid(tx + dx, ty + dy, tz)
+            sf = terrain_flags(st)
+            pts, why = 0, []
+            if collapses:
+                if "COLLAPSES" in sf:
+                    pts = 1
+                    why = ["可塌"]
+                elif "SUPPORTS_ROOF" in sf:
+                    pts = 2
+                    why = ["支撑"]
+            elif supports_roof:
+                if "SUPPORTS_ROOF" in sf:
+                    if "WALL" in sf:
+                        pts = 4
+                        why = ["墙"]
+                    elif "COLLAPSES" not in sf:
+                        pts = 3
+                        why = ["实心支撑"]
+            score += pts
+            if single:
+                score = 0
+                why.append("单点支撑归零")
+            same.append({"x": tx + dx, "y": ty + dy, "tid": st,
+                         "flags": sf, "pts": pts, "why": why})
+
+    chance = int(1.7 * score)          # C++ one_in(int) 会截断浮点数
+    forced = chance <= 1
+    return {
+        "tid": tid, "flags": fl, "base": 0 if tz == overmap_depth else -5,
+        "below": below, "same": same,
+        "below_pts": sum(b["pts"] for b in below),
+        "same_pts": sum(s["pts"] for s in same),
+        "score": score, "chance": chance, "forced": forced,
+        "prob": 1.0 if forced else 1.0 / chance,
+        "supports_roof": supports_roof, "indoors": "INDOORS" in fl,
+        "will_collapse": supports_roof and "INDOORS" not in fl,
+    }
+
+
 def omt_suffix_base(ident: str) -> str:
     """大地图上有些 id 是代码拼出来的（house_04_roof_west），退化成基名再查一次。"""
     for suf in ("_north", "_south", "_east", "_west", "_ns", "_ew", "_ne", "_nw",

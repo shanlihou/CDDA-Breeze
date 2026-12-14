@@ -14,6 +14,7 @@ import argparse
 import datetime as dt
 import json
 import os
+from functools import lru_cache
 import subprocess
 import sys
 import time
@@ -2264,7 +2265,86 @@ class MainWindow(QMainWindow):
                         (C["orange"], html_escape(veh.get("name") or veh.get("type") or ""),
                          C["dim"], html_escape(veh.get("type") or ""),
                          veh.get("parts") or 0))
+        self._append_support_rows(rows, tx, ty, z)
         self.mapDetail.setHtml("".join(rows))
+
+    def _support_tid_getter(self):
+        """返回 (x,y,z) -> 地形 id 的读取函数，带 OMT 缓存。"""
+        if not self.world or self.map_index_data is None:
+            return None
+        world, index = self.world, self.map_index_data
+
+        @lru_cache(maxsize=64)
+        def read(ox, oy, z):
+            return X.read_omt(world, index, ox, oy, z)
+
+        def get_tid(x, y, z):
+            ox, oy = X.tile_to_omt(x, y)
+            return (read(ox, oy, z).get((x, y)) or {}).get("t")
+
+        return get_tid
+
+    def _support_grid(self, cells, tx: int, ty: int, mark_center: bool = False) -> str:
+        """把 3×3 的贡献明细排成小表格；格子悬停显示地形 id。"""
+        lookup = {(c["x"] - tx, c["y"] - ty): c for c in cells}
+        out = ["<table style='border-collapse:collapse;font-size:9pt;margin:3px 0;'>"]
+        for dy in (-1, 0, 1):
+            out.append("<tr>")
+            for dx in (-1, 0, 1):
+                c = lookup.get((dx, dy))
+                if c is None:
+                    out.append("<td style='border:1px solid %s;padding:2px 6px;"
+                               "text-align:center;color:%s'>&middot;</td>"
+                               % (C["border"], C["dim"]))
+                    continue
+                pts = c["pts"]
+                col = C["green"] if pts > 0 else (C["red"] if c["tid"] else C["dim"])
+                bg = "#24372f" if pts > 0 else "#22262e"
+                mark = "&#9679;" if mark_center and c.get("center") else ""
+                sign = "" if pts < 0 else "+"
+                out.append("<td title='%s' style='border:1px solid %s;padding:2px 6px;"
+                           "text-align:center;background:%s;color:%s'>%s%d%s</td>"
+                           % (html_escape(c["tid"] or "?"), C["border"], bg, col,
+                              sign, pts, mark))
+            out.append("</tr>")
+        out.append("</table>")
+        return "".join(out)
+
+    def _append_support_rows(self, rows, tx: int, ty: int, z: int):
+        """在格详情末尾追加支撑分析，解释塌陷原因。"""
+        get_tid = self._support_tid_getter()
+        if get_tid is None:
+            return
+        try:
+            a = M.collapse_analysis(get_tid, tx, ty, z)
+            up = M.collapse_analysis(get_tid, tx, ty, z + 1, removed_below=True)
+        except Exception as exc:
+            rows.append("<div style='color:%s'>支撑分析失败：%s</div>"
+                        % (C["dim"], html_escape(str(exc))))
+            return
+
+        rows.append("<div style='color:%s;margin-top:8px;border-top:1px solid %s;"
+                    "padding-top:6px'>支撑分析 &middot; collapse_check</div>"
+                    % (C["accent"], C["border"]))
+        rows.append("<div style='color:%s;font-size:9pt'>本格 %s &middot; 起步 %+d &middot; %s</div>"
+                    % (C["dim"], html_escape(a["tid"] or "?"), a["base"],
+                       "有 SUPPORTS_ROOF，能承重" if a["will_collapse"]
+                       else ("SUPPORTS_ROOF + INDOORS，能承重但挖它不触发坍塌"
+                             if a["supports_roof"] else
+                             "无 SUPPORTS_ROOF，不承重（铺它不能防止楼上塌）")))
+        rows.append("<div style='color:%s;font-size:9pt;margin-top:4px'>"
+                    "楼下 3&times;3（绿=有支撑，&#9679;=正下方）</div>" % C["dim"])
+        rows.append(self._support_grid(a["below"], tx, ty, True))
+        rows.append("<div style='color:%s;font-size:9pt'>楼下合计 %+d &middot; 同层邻居 %+d</div>"
+                    % (C["dim"], a["below_pts"], a["same_pts"]))
+        risk = ("<b style='color:%s'>one_in(1) 必塌</b>" % C["red"] if a["forced"]
+                else "one_in(%d) 约 %.0f%%" % (a["chance"], a["prob"] * 100))
+        rows.append("<div style='margin-top:3px'>总分 <b style='color:%s'>%d</b> &rarr; %s</div>"
+                    % (C["green"] if a["score"] > 1 else C["red"], a["score"], risk))
+        up_risk = "必塌" if up["forced"] else "约 %.0f%%" % (up["prob"] * 100)
+        rows.append("<div style='color:%s;font-size:9pt;margin-top:4px'>"
+                    "挖掉本格后，楼上 (%d,%d,%d) 分数 %d &rarr; <b>%s</b></div>"
+                    % (C["orange"], tx, ty, z + 1, up["score"], up_risk))
 
     def _on_omt_picked(self, ox: int, oy: int, z: int):
         om = self._overmap_for(ox, oy)

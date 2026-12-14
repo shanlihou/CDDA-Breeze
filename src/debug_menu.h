@@ -97,6 +97,7 @@ enum class debug_menu_index : int {
     QUICKLOAD,
     EXPORT_OVERMAP_SPECIAL,
     SPAWN_COLD_ROOM_SAMPLE,
+    SPAWN_TRI_AIRSHIP,
     last
 };
 
