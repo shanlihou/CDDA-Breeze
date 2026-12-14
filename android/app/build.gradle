@@ -83,11 +83,33 @@ def projectRoot = './../..'
 def versionHeaderFile = new File(rootProject.projectDir, version_header_path)
 
 def normalizeBreezeVersion = { String value ->
-    def normalized = value.trim().replaceFirst(/(?i)^cdda-breeze[- ]?/, "")
+    // 兼容三种 tag 命名：cdda-breeze-12.8.9 / CDDA-Breeze-12.8.9 / v12.9.2
+    def normalized = value.trim().replaceFirst(/(?i)^(?:cdda-breeze[- ]?|v(?=\d))/, "")
     if (normalized.isEmpty()) {
         return ""
     }
     return "CDDA-Breeze-${normalized}"
+}
+
+def readGitDirtySuffix = {
+    // src/version.h 是构建流程自己生成/回写的文件，它的改动不应算作“工作区脏”，
+    // 否则每次安卓构建的 versionName 都会多带一个 -dirty。
+    def output = new ByteArrayOutputStream()
+    try {
+        def result = exec {
+            workingDir projectRoot
+            commandLine 'git', 'status', '--porcelain', '--', '.', ':!src/version.h'
+            standardOutput output
+            errorOutput new ByteArrayOutputStream()
+            ignoreExitValue true
+        }
+        if (result.exitValue == 0 && !output.toString('UTF-8').trim().isEmpty()) {
+            return "-dirty"
+        }
+    } catch (Exception ignored) {
+        // Source archives may not contain Git metadata.
+    }
+    return ""
 }
 
 def readVersionFromGit = {
@@ -96,16 +118,17 @@ def readVersionFromGit = {
     try {
         def result = exec {
             workingDir projectRoot
-            commandLine 'git', 'describe', '--tags', '--always', '--dirty',
+            commandLine 'git', 'describe', '--tags', '--always',
                 '--match', 'cdda-breeze-*',
                 '--match', 'CDDA-Breeze-*',
-                '--match', '[0-9A-Z]*.[0-9A-Z]*'
+                '--match', '[0-9A-Z]*.[0-9A-Z]*',
+                '--match', 'v[0-9]*'
             standardOutput output
             errorOutput errors
             ignoreExitValue true
         }
         if (result.exitValue == 0) {
-            return output.toString('UTF-8').trim()
+            return output.toString('UTF-8').trim() + readGitDirtySuffix()
         }
     } catch (Exception ignored) {
         // Source archives may not contain Git metadata.
